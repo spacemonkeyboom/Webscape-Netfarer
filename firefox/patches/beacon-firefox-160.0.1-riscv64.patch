@@ -1,0 +1,57 @@
+--- a/dom/base/Navigator.cpp
++++ b/dom/base/Navigator.cpp
+@@ -2084,6 +2084,8 @@
+ #elif defined(XP_MACOSX)
+   // Always return "MacIntel", even on ARM64 macOS like Safari does.
+   aPlatform.AssignLiteral("MacIntel");
++#elif defined(XP_HAIKU) && defined(__riscv)
++  aPlatform.AssignLiteral("Haiku riscv64");
+ #elif defined(XP_HAIKU)
+   aPlatform.AssignLiteral("Haiku x86_64");
+ #elif defined(ANDROID)
+--- a/js/src/jit/riscv64/Architecture-riscv64.cpp
++++ b/js/src/jit/riscv64/Architecture-riscv64.cpp
+@@ -4,6 +4,10 @@
+ 
+ #include "jit/riscv64/Architecture-riscv64.h"
+ 
++#if defined(__HAIKU__)
++#  include <image.h>
++#endif
++
+ #include "mozilla/TextUtils.h"
+ 
+ #include <algorithm>
+@@ -91,6 +95,10 @@
+ #if defined(JS_SIMULATOR)
+   js::jit::SimulatorProcess::FlushICache(code, size);
+ 
++#elif defined(__HAIKU__)
++  // Beacon: the kernel does fence.i locally and on other harts (SBI).
++  clear_caches(code, size, B_INVALIDATE_ICACHE | B_FLUSH_DCACHE);
++
+ #elif defined(__linux__) || defined(__OpenBSD__)
+ #  if defined(__GNUC__)
+   intptr_t end = reinterpret_cast<intptr_t>(code) + size;
+--- a/netwerk/protocol/http/nsHttpHandler.cpp
++++ b/netwerk/protocol/http/nsHttpHandler.cpp
+@@ -1224,6 +1224,8 @@
+   mOscpu.AssignLiteral("Linux armv81");
+ #elif defined(XP_IOS)
+   mOscpu.AssignLiteral("iPhone");
++#elif defined(XP_HAIKU) && defined(__riscv)
++  mOscpu.AssignLiteral("Haiku riscv64");
+ #elif defined(XP_HAIKU)
+   mOscpu.AssignLiteral("Haiku x86_64");
+ #else
+--- a/xpcom/reflect/xptcall/md/unix/moz.build
++++ b/xpcom/reflect/xptcall/md/unix/moz.build
+@@ -213,7 +213,7 @@
+                 "-fno-integrated-as",
+             ]
+ 
+-if CONFIG["OS_ARCH"] in ("Linux", "OpenBSD") and CONFIG["TARGET_CPU"] == "riscv64":
++if CONFIG["OS_ARCH"] in ("Linux", "OpenBSD", "Haiku") and CONFIG["TARGET_CPU"] == "riscv64":
+     SOURCES += [
+         "xptcinvoke_asm_riscv64.S",
+         "xptcinvoke_riscv64.cpp",

@@ -1,0 +1,6 @@
+<RCC><qresource prefix="/">
+<file>art/back.png</file><file>art/forward.png</file><file>art/reload.png</file>
+<file>art/home.png</file><file>art/search.png</file><file>art/netfarer.png</file>
+<file>art/print.png</file><file>art/security.png</file><file>art/stop.png</file>
+<file>art/newtab.png</file><file>art/emblem.gif</file><file>art/emblem_still.png</file>
+</qresource></RCC>

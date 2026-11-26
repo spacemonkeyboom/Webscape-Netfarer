@@ -1,0 +1,2 @@
+2026-11-25 grok-netfarer-v1/sheet.png -> netfarer/art/v1 (emblem W over Earth x4, comet, sparkle, 10 toolbar icons). Grok image_gen via grok-bridge, prompt.txt alongside. Original art, no references supplied.
+2026-11-25 grok-netfarer-earth-v1/earth.png -> netfarer/art/earth_v1 (seamless equirectangular Earth map for the rotating globe). Grok image_gen via grok-bridge, prompt.txt alongside.
