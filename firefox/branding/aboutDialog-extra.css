@@ -1,0 +1,8 @@
+
+/* Beacon: Netfarer is not made by Mozilla; hide the Mozilla community and
+   contribution blurbs (the disclaimer is in trademarkInfo). Beacon navy. */
+#communityDesc, #communityExperimentalDesc, #contributeDesc { display: none; }
+@media not ((prefers-contrast) and (prefers-color-scheme: light)) {
+  #aboutDialogContainer { background-color: #003262; }
+  #bottomBox { background-color: hsla(210, 100%, 8%, 0.5); }
+}

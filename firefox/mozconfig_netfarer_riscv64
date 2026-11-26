@@ -1,0 +1,65 @@
+# Beacon: Firefox 160.0.1 cross-build for Haiku/Beacon riscv64 (from x86_64 Linux).
+# Derived from HaikuPorts additional-files/mozconfig_native (MIT recipe data).
+# Webscape Netfarer (Beacon's Firefox fork): own branding, Mozilla services off.
+S=$HOME/beacon/qt5/sysroot
+CT=$HOME/beacon/haiku/generated.riscv64/cross-tools-riscv64
+mk_add_options MOZ_OBJDIR=$HOME/beacon/firefox/ff160/obj_v1
+mk_add_options MOZ_CRASHREPORTER=0
+
+ac_add_options --target=riscv64-unknown-haiku
+ac_add_options --host=x86_64-pc-linux-gnu
+ac_add_options --enable-project=browser
+ac_add_options --with-app-name=netfarer
+ac_add_options --with-app-basename=Netfarer
+ac_add_options BEACON_NETFARER=1
+ac_add_options MOZ_APP_REMOTINGNAME=netfarer
+ac_add_options --with-branding=browser/branding/netfarer
+
+export CC="clang --target=riscv64-unknown-haiku --sysroot=$S --gcc-toolchain=$CT"
+export CXX="clang++ --target=riscv64-unknown-haiku --sysroot=$S --gcc-toolchain=$CT"
+export HOST_CC=clang
+export HOST_CXX=clang++
+ac_add_options --enable-linker=lld
+export RUSTC_TARGET_OVERRIDE=riscv64gc-unknown-haiku   # informational
+export PKG_CONFIG_SYSROOT_DIR=$S
+export PKG_CONFIG_LIBDIR=$S/boot/system/develop/lib/pkgconfig:$S/boot/system/data/pkgconfig
+export PKG_CONFIG_PATH=
+ac_add_options --with-libclang-path=$HOME/beacon/firefox/tools/llvm19/lib
+export CBINDGEN=$HOME/beacon/firefox/tools/bin/cbindgen
+export RUSTC=$HOME/.rustup/toolchains/beacon/bin/rustc
+export CARGO=$HOME/.rustup/toolchains/beacon/bin/cargo
+
+ac_add_options --enable-default-toolkit=cairo-haiku
+ac_add_options --enable-audio-backends=haiku
+
+ac_add_options --with-system-ffi
+ac_add_options --with-system-jpeg
+ac_add_options --with-system-libevent
+ac_add_options --with-system-libvpx
+ac_add_options --with-system-nspr
+ac_add_options --with-system-nss
+ac_add_options --with-system-webp
+ac_add_options --with-system-zlib
+
+ac_add_options --disable-tests
+ac_add_options --disable-updater
+ac_add_options --disable-crashreporter
+ac_add_options --disable-valgrind
+ac_add_options --without-wasm-sandboxed-libraries
+ac_add_options --disable-webrtc
+ac_add_options --enable-jit
+ac_add_options --disable-lto
+ac_add_options --enable-optimize=-O2
+ac_add_options --disable-debug
+ac_add_options --disable-debug-symbols
+ac_add_options --disable-bootstrap
+
+# Mozilla services: off at runtime via branding/netfarer/pref/firefox-branding.js
+# (telemetry, data reporting, Normandy/Nimbus, Pocket, sponsored content, FxA/Sync,
+# safe browsing). Crash reporter and updater are disabled above. No API keyfiles
+# are given, so Google/Mozilla service keys are empty by default.
+# At the next CLEAN rebuild also disable them at build time. These change
+# mozilla-config.h, so they force a full C++ rebuild (~6 h at -j3):
+# ac_add_options MOZ_NORMANDY=
+# ac_add_options MOZ_SERVICES_HEALTHREPORT=
+# ac_add_options MOZ_SERVICES_SYNC=

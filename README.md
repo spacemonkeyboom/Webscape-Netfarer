@@ -16,8 +16,8 @@ wants a classic-styled Firefox fork.
 | Part | State |
 |---|---|
 | Firefox 160.0.1 cross-build for riscv64 Haiku/Beacon | `mach configure` passes; first full compile in progress |
-| riscv64 portability patch | 3 fixes (xptcall build, JIT instruction-cache flush, platform string) |
-| Netfarer branding (names, icons, Mozilla services off) | next |
+| riscv64 portability patch | 4 fixes (xptcall build, JIT instruction-cache flush, wasm signal context, platform string) |
+| Netfarer branding (names, icons, Mozilla services off) | done as a patch (`firefox/patches/beacon-netfarer-branding.patch`, generator in `firefox/branding/`); a sweep of leftover "Firefox" strings is still to do |
 | Classic UI + animated W emblem throbber, Classic/Compact switch | planned after it runs |
 | Qt shell prototype (`qt-shell/`) | runs on Beacon with Qt 5 and Qt 6; UI preview only, no web engine |
 

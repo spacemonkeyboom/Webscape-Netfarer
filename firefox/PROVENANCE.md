@@ -12,9 +12,24 @@
   PATCH() does this for all crates.
 - notes/beacon-firefox-160.0.1-riscv64.patch: Beacon's own changes, MPL-2.0 (same
   licence as the files changed). Contents: navigator.platform / oscpu report
-  "Haiku riscv64" on riscv64 (patchset hardcodes "Haiku x86_64"); xptcall riscv64 sources enabled for OS_ARCH Haiku; SpiderMonkey riscv64 FlushICache uses Haiku clear_caches(B_INVALIDATE_ICACHE) (kernel does fence.i + SBI remote fence.i).
+  "Haiku riscv64" on riscv64 (patchset hardcodes "Haiku x86_64"); xptcall riscv64 sources enabled for OS_ARCH Haiku; SpiderMonkey riscv64 FlushICache uses Haiku clear_caches(B_INVALIDATE_ICACHE) (kernel does fence.i + SBI remote fence.i); wasm signal handler reads the Haiku riscv64 vregs (pc, x[0]=ra, x[1]=sp, x[7]=s0), layout checked against the Beacon kernel's arch_thread.cpp.
 - notes/mozconfig_riscv64: derived from HaikuPorts additional-files/mozconfig_native;
   official branding removed (browser/branding/unofficial, app name beaconfox).
+- notes/beacon-netfarer-branding.patch (apply after the riscv64 patch, with `git apply`
+  because it has binary PNGs): Webscape Netfarer, Beacon's Firefox fork. MPL-2.0 for the
+  changed Mozilla files (browser/moz.configure: BEACON_NETFARER implies vendor "Beacon
+  Project" and profile "Netfarer"; netwerk/protocol/http: "Netfarer/0.1" UA token after
+  "Firefox/160.0") and for the text files of the new browser/branding/netfarer, which
+  are derived from browser/branding/unofficial and keep its MPL headers (brand
+  names, About-dialog disclaimer "Based on Mozilla Firefox; not affiliated with or
+  endorsed by Mozilla.", default prefs turning Mozilla services off).
+  Icons and About logos: cut and scaled from frame 0 of ~/beacon/netfarer/art/anim_v4/
+  throbber_192.gif (Grok-made, see ~/beacon/netfarer/art/credit_log.txt) by
+  notes/netfarer/make-branding.py (MIT). No Mozilla or Netscape artwork or logos;
+  the wordmark SVGs are plain text "Webscape Netfarer". Generator inputs in notes/netfarer/.
+- notes/mozconfig_netfarer_riscv64: mozconfig_riscv64 plus the Netfarer identity
+  (app name netfarer, basename Netfarer, remoting name netfarer, BEACON_NETFARER=1,
+  --with-branding=browser/branding/netfarer).
 - Tools: cbindgen 0.29.4 (crates.io, cargo install --locked, ~/beacon/firefox/tools);
   host clang/lld 19 (Debian); Rust 1.100.0 "beacon" toolchain (~/beacon/rust).
 - Nothing contributed upstream.

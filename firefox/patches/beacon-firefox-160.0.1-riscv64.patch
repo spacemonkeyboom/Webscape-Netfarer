@@ -33,6 +33,22 @@
  #elif defined(__linux__) || defined(__OpenBSD__)
  #  if defined(__GNUC__)
    intptr_t end = reinterpret_cast<intptr_t>(code) + size;
+--- a/js/src/wasm/WasmSignalHandlers.cpp
++++ b/js/src/wasm/WasmSignalHandlers.cpp
+@@ -237,6 +237,13 @@
+ #      define R01_sig(p) ((p)->uc_mcontext.mc_gpr[1])
+ #      define R32_sig(p) ((p)->uc_mcontext.mc_srr0)
+ #    endif
++#  elif defined(XP_HAIKU) && defined(__riscv)
++// Beacon: Haiku riscv64 vregs keep x1..x31 in x[0..30] (x[0]=ra, x[1]=sp,
++// x[7]=s0/fp) and the pc separately; the kernel restores pc on sigreturn.
++#    define RPC_sig(p) ((p)->uc_mcontext.pc)
++#    define RRA_sig(p) ((p)->uc_mcontext.x[0])
++#    define R02_sig(p) ((p)->uc_mcontext.x[1])
++#    define RFP_sig(p) ((p)->uc_mcontext.x[7])
+ #  elif defined(XP_HAIKU)
+ #    define EIP_sig(p) ((p)->uc_mcontext.eip)
+ #    define EBP_sig(p) ((p)->uc_mcontext.ebp)
 --- a/netwerk/protocol/http/nsHttpHandler.cpp
 +++ b/netwerk/protocol/http/nsHttpHandler.cpp
 @@ -1224,6 +1224,8 @@
