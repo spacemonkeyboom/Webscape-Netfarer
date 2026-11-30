@@ -1,2 +1,3 @@
 2026-11-25 grok-netfarer-v1/sheet.png -> netfarer/art/v1 (emblem W over Earth x4, comet, sparkle, 10 toolbar icons). Grok image_gen via grok-bridge, prompt.txt alongside. Original art, no references supplied.
 2026-11-25 grok-netfarer-earth-v1/earth.png -> netfarer/art/earth_v1 (seamless equirectangular Earth map for the rotating globe). Grok image_gen via grok-bridge, prompt.txt alongside.
+2026-11-30 art/earth/earth.png is a new equirectangular Earth. tools/make_emblem_v5.py wraps it on a sphere, draws the W, and writes emblem_still.png, emblem.gif, globe.gif, and the throbber gifs. The W is set in Liberation Serif Bold, not generated as text.

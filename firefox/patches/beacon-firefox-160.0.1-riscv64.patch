@@ -86,3 +86,23 @@
    return nullptr;
  #  else
    uint64_t rand = js::GenerateRandomSeed();
+
+--- a/browser/app/profile/firefox.js
++++ b/browser/app/profile/firefox.js
+@@ -24,5 +24,16 @@
+   pref("browser.hiddenWindowChromeURL", "chrome://browser/content/hiddenWindowMac.xhtml");
+ #endif
+ 
++#ifdef XP_HAIKU
++  // dom.max_script_run_time is a static pref (mirror: always). The compiled
++  // default is 10. Content processes copy the parent's shared map once at
++  // startup, so a user.js value of 0 does not stop them killing long scripts.
++  // Set the default here. A rebuild is required before this replaces a
++  // binary patch. On the 2026-11-30 Orange Pi RV binary the int32 10 lived
++  // at libxul.so file offset 165164148 (0x9d83474) and was written to 0.
++  // A second 10 at offset 165165392 is a different pref. See docs/PICKUP.md.
++  pref("dom.max_script_run_time", 0);
++#endif
++
+ // Set add-ons abuse report related prefs specific to Firefox Desktop.
+ pref("extensions.abuseReport.enabled", true);

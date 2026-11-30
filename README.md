@@ -11,12 +11,20 @@ wants a classic-styled Firefox fork.
 > Based on Mozilla Firefox; not affiliated with or endorsed by Mozilla.
 > Not affiliated with Netscape. All artwork is AI-generated with Grok (xAI).
 
-## Status (November 30, 2026): it opens on the Orange Pi RV
+Mozilla requires a modified Firefox to be rebranded. That is why this browser is
+Webscape Netfarer and does not use the Firefox name or logos. We hope other
+projects can make use of our code.
 
-Netfarer 160.0.1 opened on the board's HDMI display and loaded the YouTube front page. The page skeleton is up. Video images were still gray placeholders while fonts were transferring (`fonts.gstatic.com`). There is still no binary to download. The screenshot was taken on the board.
+Another tree can continue from [docs/PICKUP.md](docs/PICKUP.md). It has the board commands, the confirmed media results, and the files worth copying.
+
+## Status (November 30, 2026): YouTube plays on the Orange Pi RV
+
+Netfarer 160.0.1 plays YouTube on the board's HDMI display. The picture below is the start of Action Retro's "NetBSD is Literally Magic," after the commercial. Playback is very slow. It is not usable for watching video until hardware acceleration is done, and that is the next piece of work. The Firefox window is not the full themed daily driver yet.
+
+The riscv64 executable for Haiku-family systems is attached to the release. It is the build that produced this picture, including the script-watchdog edit and the video libraries. Video plays only when AV1 is off. That preference is in the release notes.
 
 <p align="center">
-  <img src="docs/rv-hdmi-2026-11-30.png" alt="Webscape Netfarer on an Orange Pi RV HDMI display, showing the YouTube front page skeleton" width="860">
+  <img src="docs/yt-action-retro-2026-11-30.png" alt="Webscape Netfarer on an Orange Pi RV playing the start of an Action Retro video on YouTube" width="860">
 </p>
 
 The first GUI launch crashed in `js::jit::InitializeJit()`. Haiku returns `EFAULT` when the JIT's 2 GiB reservation uses an address hint outside the Sv39 user range, instead of ignoring the hint. The running build used `firefox/mmapfix.so` (built from `firefox/mmapfix.c` on the board). The same fix is in `firefox/patches/beacon-firefox-160.0.1-riscv64.patch` for the next rebuild: on Haiku, the hint is null and the kernel places the reservation.
@@ -25,9 +33,9 @@ The first GUI launch crashed in `js::jit::InitializeJit()`. Haiku returns `EFAUL
 |---|---|
 | Firefox 160.0.1 cross-build for riscv64 Haiku/Beacon | Built. Runs on the Orange Pi RV HDMI display |
 | riscv64 portability patch | xptcall, JIT instruction-cache flush, wasm signal context, platform string, and the JIT mmap hint |
-| On the board, November 30 | YouTube front page skeleton. Headless screenshot mode is not supported on Haiku |
+| On the board, November 30 | YouTube playback works and is very slow. Headless screenshot mode is not supported on Haiku |
 | Netfarer branding (names, icons, Mozilla services off) | done as a patch (`firefox/patches/beacon-netfarer-branding.patch`, generator in `firefox/branding/`); a sweep of leftover "Firefox" strings is still to do |
-| Classic UI + animated W emblem throbber, Classic/Compact switch | planned after it runs |
+| Classic UI + animated W emblem, small Webscape globe in the modern bar | art and Qt shell done; Firefox chrome still to follow |
 | Qt shell prototype (`qt-shell/`) | runs on Beacon with Qt 5 and Qt 6; UI preview only, no web engine |
 
 ## What's here
@@ -45,8 +53,8 @@ The first GUI launch crashed in `js::jit::InitializeJit()`. Haiku returns `EFAUL
 
 ## Planned features
 
-- **Classic and Compact interfaces**, switchable at any time, as in the Qt prototype.
-- **Animated W emblem** in the toolbar while pages load, like browsers of the 1990s.
+- **Classic and Compact interfaces** in the Qt shell, switchable at any time. The Firefox build's chrome is the remaining piece.
+- **Animated W emblem** on the Classic toolbar, and a small spinning Webscape globe on the modern bar (View > Webscape globe, on by default).
 - Mozilla's online services off by default: telemetry, studies, crash reporting, the updater,
   Pocket, sponsored content and Sync. Add-ons from Mozilla's add-on site still work.
 - Tracks Firefox ESR for security updates.

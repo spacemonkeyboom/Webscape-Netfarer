@@ -203,6 +203,9 @@ public:
 
 		QSettings settings;
 		_SetCompact(settings.value("compact", true).toBool());
+		fGlobe->setChecked(settings.value("globe", true).toBool());
+		connect(fGlobe, &QAction::toggled, this, &BrowserWindow::_SetGlobe);
+		_SetGlobe(fGlobe->isChecked());
 		NewTab(QUrl(kHome));
 	}
 
@@ -283,6 +286,9 @@ private:
 		fCompact = new QAction(tr("Compact"), this);
 		fCompact->setCheckable(true);
 		fCompact->setShortcut(Qt::CTRL | Qt::SHIFT | Qt::Key_C);
+		fGlobe = new QAction(tr("Webscape globe"), this);
+		fGlobe->setCheckable(true);
+		fGlobe->setStatusTip(tr("Show a small spinning globe while a page loads."));
 
 		connect(fBack, &QAction::triggered, this, [this] { _Current()->Back(); });
 		connect(fForward, &QAction::triggered, this, [this] { _Current()->Forward(); });
@@ -320,6 +326,7 @@ private:
 		file->addAction(tr("Quit"), qApp, &QApplication::quit, QKeySequence::Quit);
 		QMenu* view = menuBar()->addMenu(tr("&View"));
 		view->addAction(fCompact);
+		view->addAction(fGlobe);
 		view->addAction(fReload);
 		view->addAction(fStop);
 		QMenu* go = menuBar()->addMenu(tr("&Go"));
@@ -355,8 +362,9 @@ private:
 		row->addLayout(fAddressHost, 1);
 
 		fMiniEmblem = new QLabel;
-		fMiniMovie = new QMovie(":/art/emblem.gif", QByteArray(), this);
+		fMiniMovie = new QMovie(":/art/globe.gif", QByteArray(), this);
 		fMiniMovie->setScaledSize(QSize(24, 24));
+		fMiniEmblem->setToolTip(tr("Webscape globe"));
 		fMiniEmblem->setMovie(fMiniMovie);
 		fMiniMovie->jumpToFrame(0);
 		row->addWidget(fMiniEmblem);
@@ -453,12 +461,24 @@ private:
 		fBubble->hide();
 	}
 
+	void _SetGlobe(bool on)
+	{
+		QSettings().setValue("globe", on);
+		fMiniEmblem->setVisible(on);
+		if (!on) {
+			fMiniMovie->stop();
+			fMiniMovie->jumpToFrame(0);
+		}
+	}
+
 	void _SetLoading(bool loading)
 	{
-		for (QMovie* m : {fMiniMovie, fBigMovie}) {
-			if (loading)
-				m->start();
-			else {
+		if (loading) {
+			fBigMovie->start();
+			if (fGlobe->isChecked())
+				fMiniMovie->start();
+		} else {
+			for (QMovie* m : {fMiniMovie, fBigMovie}) {
 				m->stop();
 				m->jumpToFrame(0);
 			}
@@ -591,7 +611,7 @@ private:
 	QMovie* fBigMovie;
 	bool fIsCompact = true;
 	QAction *fBack, *fForward, *fReload, *fHome, *fSearch, *fNetfarer, *fPrint,
-		*fSecurity, *fStop, *fNewTab, *fCompact;
+		*fSecurity, *fStop, *fNewTab, *fCompact, *fGlobe;
 };
 
 
