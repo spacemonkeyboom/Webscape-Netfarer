@@ -71,3 +71,18 @@
      SOURCES += [
          "xptcinvoke_asm_riscv64.S",
          "xptcinvoke_riscv64.cpp",
+--- a/js/src/jit/ProcessExecutableMemory.cpp
++++ b/js/src/jit/ProcessExecutableMemory.cpp
+@@ -434,10 +434,13 @@
+ static void* ComputeRandomAllocationAddress() {
+-#  ifdef __OpenBSD__
++#  if defined(__OpenBSD__) || defined(__HAIKU__)
+   // OpenBSD already has random mmap and the idea that all x64 cpus
+   // have 48-bit address space is not correct. Returning nullptr
+   // allows OpenBSD do to the right thing.
++  // Haiku's mmap returns EFAULT when the hint is outside the user
++  // address space (Sv39 on riscv64) instead of choosing another
++  // address. A null hint lets the kernel place the JIT reservation.
+   return nullptr;
+ #  else
+   uint64_t rand = js::GenerateRandomSeed();
