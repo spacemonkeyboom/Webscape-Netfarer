@@ -15,6 +15,12 @@ Mozilla requires a modified Firefox to be rebranded. That is why this browser is
 Webscape Netfarer and does not use the Firefox name or logos. We hope other
 projects can make use of our code.
 
+## Developers
+
+[spacemonkeyboom](https://github.com/spacemonkeyboom) maintains Webscape Netfarer and publishes the releases.
+
+Grok (xAI) is a developer on Webscape Netfarer. The same credit is on [Beacon](https://github.com/spacemonkeyboom/Beacon-OS). Machine assistance is disclosed.
+
 Another tree can continue from [docs/PICKUP.md](docs/PICKUP.md). It has the board commands, the confirmed media results, and the files worth copying.
 
 ## Status (November 30, 2026): YouTube plays on the Orange Pi RV
