@@ -8,7 +8,7 @@ Order from the user on 2026-11-30: get YouTube playback working, post that worki
 
 The early post has to say this in plain words: video does play, and it is very slow. It is unusable for watching video until hardware acceleration is done, and that work is next on the list. Do not call that first executable a daily-driver video player.
 
-The GitHub project description, set when that post goes up, must say Mozilla requires the rebrand, and that we hope other projects can make use of the code. Use this About text: "Webscape Netfarer: a Firefox-based browser for Beacon and other Haiku-family systems. Mozilla requires a modified Firefox to be rebranded, so this project does not use the Firefox name or logo. We hope other projects can make use of our code." The README opening says the same thing. Do not change the live About field before that post.
+The GitHub project description was set with the 2026-11-30 release. The live About text is: "Webscape Netfarer: a Firefox-based browser for Beacon and other Haiku-family systems. Mozilla requires a modified Firefox to be rebranded, so this project does not use the Firefox name or logo. We hope other projects can make use of our code." The README opening says the same thing. The release is https://github.com/spacemonkeyboom/Webscape-Netfarer/releases/tag/netfarer-riscv64-2026-11-30 and the source commit is 913393f.
 
 Another developer can point an agent at this file and continue, or copy the named files into a Haiku or RISC-V tree. The text is MIT. Code keeps the licence in its own file. Nothing here is a Mozilla or Netscape trademark.
 
@@ -102,7 +102,7 @@ The Qt shell compiles. View > Webscape globe shows or hides the small globe. `QS
 
 ## Executable, 2026-11-30
 
-The release asset is `netfarer-riscv64-2026-11-30.tar.gz`. It is not a file in git. SHA-256 `d116ebd6e86736d6b9f323ef9de6fee8f0468129d6b6d60ca4364b2113026dd1`. It was streamed from `/boot/home/netfarer_v1/netfarer_bundle_v1` on the Orange Pi RV. It contains `netfarer/`, `lib/`, `fonts/`, `mmapfix.so`, `mmapfix.c`, `run.sh`, and `profile-template/user.js`. It does not contain profiles, caches, logs, or screenshots. `libxul.so` inside it is 166126864 bytes, and offset 165164148 is `00 00 00 00`. Offset 165165392 is still `0a 00 00 00`. `lib/` is the directory the running browser searched, so it includes the FFmpeg 4.3 libraries and the other libraries that were beside them. `profile-template/user.js` turns AV1 off and does not turn WebM off.
+The release asset is `netfarer-riscv64-2026-11-30.tar.gz`, published at https://github.com/spacemonkeyboom/Webscape-Netfarer/releases/tag/netfarer-riscv64-2026-11-30. It is not a file in git. SHA-256 `d116ebd6e86736d6b9f323ef9de6fee8f0468129d6b6d60ca4364b2113026dd1`. The uploaded size is 131361338 bytes. It was streamed from `/boot/home/netfarer_v1/netfarer_bundle_v1` on the Orange Pi RV. It contains `netfarer/`, `lib/`, `fonts/`, `mmapfix.so`, `mmapfix.c`, `run.sh`, and `profile-template/user.js`. It does not contain profiles, caches, logs, or screenshots. `libxul.so` inside it is 166126864 bytes, and offset 165164148 is `00 00 00 00`. Offset 165165392 is still `0a 00 00 00`. `lib/` is the directory the running browser searched, so it includes the FFmpeg 4.3 libraries and the other libraries that were beside them. `profile-template/user.js` turns AV1 off and does not turn WebM off.
 
 Unpack and launch instructions are in `firefox/RISCV64-BINARY.md`.
 
