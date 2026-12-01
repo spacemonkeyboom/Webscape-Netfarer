@@ -19,8 +19,6 @@ projects can make use of our code.
 
 [spacemonkeyboom](https://github.com/spacemonkeyboom) maintains Webscape Netfarer and publishes the releases.
 
-[X512](https://github.com/X547) brought Haiku up on RISC-V, wrote the Wayland server, and wrote [Nebula](https://github.com/X547/nvidia-haiku), the NVIDIA driver for Turing and newer cards, including the NVDEC media-kit decoder. He brought NVIDIA acceleration up on the Milk-V Titan.
-
 Grok (xAI) is a developer on Webscape Netfarer. The same credit is on [Beacon](https://github.com/spacemonkeyboom/Beacon-OS). Machine assistance is disclosed.
 
 Another tree can continue from [docs/PICKUP.md](docs/PICKUP.md). It has the board commands, the confirmed media results, and the files worth copying.
