@@ -19,7 +19,7 @@ projects can make use of our code.
 
 [spacemonkeyboom](https://github.com/spacemonkeyboom) maintains Webscape Netfarer and publishes the releases.
 
-[X512](https://github.com/X547) has done more for BeOS than anybody since BeIA fell in 2001. We stand on his shoulders. He brought Haiku up on RISC-V hardware, wrote the Wayland server a modern browser runs on, and wrote [Nebula](https://github.com/X547/nvidia-haiku), the NVIDIA driver for Turing and newer cards, including the NVDEC media-kit decoder for H.264, H.265, and VP9. In November 2026 he brought that acceleration up on the Milk-V Titan. That work is his. Webscape Netfarer follows it.
+[X512](https://github.com/X547) brought Haiku up on RISC-V, wrote the Wayland server, and wrote [Nebula](https://github.com/X547/nvidia-haiku), the NVIDIA driver for Turing and newer cards, including the NVDEC media-kit decoder. He brought NVIDIA acceleration up on the Milk-V Titan.
 
 Grok (xAI) is a developer on Webscape Netfarer. The same credit is on [Beacon](https://github.com/spacemonkeyboom/Beacon-OS). Machine assistance is disclosed.
 
