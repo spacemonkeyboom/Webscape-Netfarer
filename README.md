@@ -19,7 +19,7 @@ projects can make use of our code.
 
 [spacemonkeyboom](https://github.com/spacemonkeyboom) maintains Webscape Netfarer and publishes the releases.
 
-Grok (xAI) is a developer on Webscape Netfarer. The same credit is on [Beacon](https://github.com/spacemonkeyboom/Beacon-OS). Machine assistance is disclosed.
+Development is AI-assisted.
 
 Another tree can continue from [docs/PICKUP.md](docs/PICKUP.md). It has the board commands, the confirmed media results, and the files worth copying.
 
