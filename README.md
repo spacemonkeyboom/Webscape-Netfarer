@@ -1,6 +1,6 @@
 # Webscape Netfarer
 
-<p align="center"><img src="art/throbber/throbber_192.gif" alt="The animated Netfarer emblem: a W over a turning Earth, with comets" width="160"></p>
+<p align="center"><img src="art/brand_v1/throbber/256/throbber_256.gif" alt="The animated Netfarer emblem: a white W over a turning Earth, with a gold glint" width="160"></p>
 
 **Webscape Netfarer** is a web browser based on Mozilla Firefox, made for the
 [Beacon](https://github.com/spacemonkeyboom/Beacon-OS) operating system (a Haiku-compatible
@@ -10,6 +10,8 @@ wants a classic-styled Firefox fork.
 
 > Based on Mozilla Firefox; not affiliated with or endorsed by Mozilla.
 > Not affiliated with Netscape. All artwork is AI-generated with Grok (xAI).
+
+<p align="center"><img src="art/brand_v1/previews/brand_board.png" alt="Netfarer brand set: splash card, app icons, wordmarks, and the retro browser window mockup" width="860"></p>
 
 Mozilla requires a modified Firefox to be rebranded. That is why this browser is
 Webscape Netfarer and does not use the Firefox name or logos. We hope other
@@ -35,7 +37,7 @@ The first GUI launch crashed in `js::jit::InitializeJit()`. Haiku returns `EFAUL
 | riscv64 portability patch | xptcall, JIT instruction-cache flush, wasm signal context, platform string, and the JIT mmap hint |
 | On the board, November 30 | YouTube playback works and is very slow. Headless screenshot mode is not supported on Haiku |
 | Netfarer branding (names, icons, Mozilla services off) | done as a patch (`firefox/patches/beacon-netfarer-branding.patch`, generator in `firefox/branding/`); a sweep of leftover "Firefox" strings is still to do |
-| Classic UI + animated W emblem, small Webscape globe in the modern bar | art and Qt shell done; Firefox chrome still to follow |
+| Classic UI + animated W emblem, small Webscape globe in the modern bar | new brand set done (`art/brand_v1`, December 4); retro Firefox interface in progress. The modern interface is the stock Firefox UI with Netfarer names and icon |
 | Qt shell prototype (`qt-shell/`) | runs on Beacon with Qt 5 and Qt 6; UI preview only, no web engine |
 
 ## What's here
@@ -44,8 +46,12 @@ The first GUI launch crashed in `js::jit::InitializeJit()`. Haiku returns `EFAUL
   `PROVENANCE.md`, `STATUS.md`) and `patches/`, applied on top of Firefox 160.0.1 with the
   Haiku platform patchset from HaikuPorts (see `PROVENANCE.md` for the exact revision; that
   patchset is not redistributed here).
-- `art/`: the Netfarer emblem, the animated throbber (Earth turning under the W, with comets)
-  and the toolbar icons, plus `CREDITS-log.txt` with how each was made.
+- `art/brand_v1/`: the current brand set: Webscape, Netfarer and Webscape Netfarer wordmarks,
+  app icons (16 to 256 px), the W-globe throbber (32, 64 and 256 px), the splash/About card,
+  retro window and toolbar mockups, and `STYLE-GUIDE.md`. Art by Grok; `src/` holds the
+  scripts that crop, scale and assemble it. Research notes: `docs/BRANDING-RESEARCH.md`.
+- `art/` (older folders): the first emblem, throbber (with comets) and toolbar icons, plus
+  `CREDITS-log.txt` with how each was made.
 - `qt-shell/`: the original Qt widgets prototype of the Netfarer interface, with the Classic
   and Compact layouts (Compact is the default; View > Classic switches and is remembered).
 - `docs/`: the design notes and UI mockups. The mockups predate the decision to base Netfarer

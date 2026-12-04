@@ -1,0 +1,15 @@
+Use your image_gen tool (do not write code to draw). Make exactly ONE image, aspect ratio 3:2, the smallest size you can produce. Do not run other commands or touch other files.
+
+It is an original art sheet for a late-1990s-style web browser. Style: crisp late-90s software icon art (like 1997 desktop icons), limited palette with subtle ordered-dither shading, clean sharp edges, light from the top-left, but polished enough to look great on a modern screen. Colours: deep navy #003262, royal blue, sky blue, white, small gold accents. NO text and NO letters anywhere except the capital letter W described below.
+
+Background of the whole sheet: flat pure magenta #FF00FF (solid, no gradient, no shadow), so items can be cut out.
+
+Layout: 3 columns x 2 rows of equal square cells, one item centred in each cell with magenta margin around it:
+1. The app icon: a whole round planet Earth globe (deep blue oceans, green and tan continents, bright highlight at top-left, darker limb at bottom-right, thin pale-blue atmosphere rim), and in front of its centre a big bold white serif capital letter W with slab serifs, thick and thin strokes, a dark navy outline and a soft bevel. The W is wider than half the globe. No square background, only globe + W on magenta.
+2. The same icon redrawn for tiny 16-32 pixel use: simpler, chunkier, bold dark outline, very few details, high contrast.
+3. The letter W alone, exactly the same design as in cell 1, large, on magenta.
+4. The globe alone (no W), same design as cell 1.
+5. A square tile of deep navy outer space with a few small white and pale-blue stars, slightly lighter navy toward the bottom, completely empty otherwise (fills the whole cell edge to edge).
+6. A small gold-and-white four-pointed sparkle glint, on magenta.
+
+Save as PNG to sheet.png in this folder (convert if JPEG). Write only that file. Reply one line.

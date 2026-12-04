@@ -1,0 +1,12 @@
+Use your image_gen tool (do not write code to draw). Make exactly ONE image, aspect ratio 3:2, the smallest size you can produce. Do not run other commands or touch other files.
+
+It is an original logo-type sheet for a late-1990s-style software brand. Spell every word EXACTLY as written, letter by letter. Style: 1997 software box typography, bold serif lettering with a subtle chiselled bevel and a soft drop shadow, crisp clean edges, elegant, not cheesy. Colours: deep navy #003262, royal blue, sky blue, white, small gold accent. No other text, no icons, no globes, no pictures.
+
+The sheet is split into two halves side by side:
+- LEFT half: flat plain white background. Stacked vertically with space between them, three wordmarks in navy and royal blue:
+  1. "Webscape"
+  2. "Netfarer"
+  3. "Webscape Netfarer" on one line ("Webscape" smaller and letter-spaced, "Netfarer" larger).
+- RIGHT half: flat plain deep navy #003262 background. The same three wordmarks in the same positions, in white and sky blue with a gold hairline accent.
+
+Save as PNG to sheet.png in this folder (convert if JPEG). Write only that file. Reply one line.

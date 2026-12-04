@@ -1,0 +1,16 @@
+Use your image_gen tool (do not write code to draw). Make exactly ONE image, aspect ratio 16:9, the smallest size you can produce. Do not run other commands or touch other files.
+
+It is an original UI mockup screenshot of a late-1990s-style web browser named "Webscape Netfarer", made to look great on a modern screen: crisp pixel-perfect 1997 desktop UI, light grey #D8D8D8 panels, 1-pixel light/dark bevels lit from the top-left, small crisp sans-serif labels. Accent colour deep navy #003262 and royal blue. Spell all text EXACTLY as written.
+
+The full browser window, top to bottom:
+1. Title bar: a small yellow rounded tab at top-left reading "Beacon Home - Webscape Netfarer".
+2. Menu bar: File  Edit  View  Go  Bookmarks  Tools  Window  Help.
+3. Big toolbar of raised bevelled square buttons, each a colourful chunky 1997-style icon with its label underneath: Back (left arrow), Forward (right arrow), Reload (circular arrow), Home (house), Search (magnifying glass), Print (printer), Security (padlock), Stop (red octagon with a white hand). At the far RIGHT end of this toolbar: a sunken square well holding the browser's logo animation: a small round blue Earth globe with a bold white serif W in front of it, on deep navy space with tiny stars.
+4. Location bar: a bookmark-folder button labelled "Bookmarks", the label "Location:", a white sunken text field containing a small padlock and "https://beacon-os.org/", and a drop-down arrow.
+5. Personal bar of small flat link buttons: "Beacon News", "Haiku", "RISC-V", "Software".
+6. A row of three tabs: "Beacon Home" (active), "Release Notes", "Downloads", and a small new-tab button.
+7. Page area: a welcome page with a deep navy banner reading "Welcome to Webscape Netfarer" in white serif type, then a white page with a heading "What's New" and a few short lines of text.
+8. Status bar: a small padlock icon at the left, a sunken progress meter half filled with royal blue, and the text "Document: Done".
+No other logos, no ships, no lighthouses, no comets, no meteors.
+
+Save as PNG to retro.png in this folder (convert if JPEG). Write only that file. Reply one line.

@@ -1,0 +1,8 @@
+Use your image_gen tool (do not write code to draw). Make exactly ONE image, aspect ratio 3:2, the smallest size you can produce. Do not run other commands or touch other files.
+
+It is an original splash / About screen for a late-1990s-style web browser named "Webscape Netfarer", shown on a modern screen. Spell all text EXACTLY as written. Style: 1997 software splash card, crisp and polished, limited palette with gentle ordered-dither gradients, light from the top-left.
+
+Composition: a landscape card with a thin raised grey bevelled frame (like a 1997 dialog). Inside, a deep navy (#003262) to dark-indigo night-space gradient with a few small stars. On the LEFT: a large round planet Earth globe (deep blue oceans, green and tan continents, highlight at top-left, thin pale-blue atmosphere rim) with a big bold white slab-serif capital W standing in front of the centre of the globe, the W outlined in dark navy with a soft bevel. On the RIGHT, set in bold serif with a subtle bevel and drop shadow: small letter-spaced "WEBSCAPE" above a large "Netfarer". Under it in small clean sans-serif: "Version 1.0 for Beacon". At the bottom in tiny sans-serif: "Based on Mozilla Firefox. Not affiliated with Mozilla." and below it "Loading...".
+No other logos, no ships, no lighthouses, no comets, no meteors.
+
+Save as PNG to splash.png in this folder (convert if JPEG). Write only that file. Reply one line.
