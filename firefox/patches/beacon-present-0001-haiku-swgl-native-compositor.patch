@@ -1,0 +1,1340 @@
+diff -ruN a/gfx/webrender_bindings/moz.build b/gfx/webrender_bindings/moz.build
+--- a/gfx/webrender_bindings/moz.build	2026-12-04 09:27:44.665101050 -0500
++++ b/gfx/webrender_bindings/moz.build	2026-12-04 09:27:44.673101216 -0500
+@@ -109,6 +109,14 @@
+         "RenderWaylandTextureHost.cpp",
+     ]
+ 
++if CONFIG["MOZ_WIDGET_TOOLKIT"] == "haiku":
++    EXPORTS.mozilla.webrender += [
++        "RenderCompositorHaikuSWGL.h",
++    ]
++    SOURCES += [
++        "RenderCompositorHaikuSWGL.cpp",
++    ]
++
+ if CONFIG["MOZ_WIDGET_TOOLKIT"] in ("android", "gtk", "haiku"):
+     CXXFLAGS += CONFIG["CAIRO_FT_CFLAGS"]
+ 
+diff -ruN a/gfx/webrender_bindings/RenderCompositor.cpp b/gfx/webrender_bindings/RenderCompositor.cpp
+--- a/gfx/webrender_bindings/RenderCompositor.cpp	2026-12-04 09:27:44.665101050 -0500
++++ b/gfx/webrender_bindings/RenderCompositor.cpp	2026-12-04 09:27:44.673101216 -0500
+@@ -30,6 +30,10 @@
+ #  include "mozilla/webrender/RenderCompositorNative.h"
+ #endif
+ 
++#ifdef MOZ_WIDGET_HAIKU
++#  include "mozilla/webrender/RenderCompositorHaikuSWGL.h"
++#endif
++
+ #ifdef XP_DARWIN
+ #  include "mozilla/webrender/RenderCompositorNative.h"
+ #endif
+@@ -211,6 +215,10 @@
+     if (!gfxPlatform::IsHeadless()) {
+       return RenderCompositorNativeSWGL::Create(aWidget, aError);
+     }
++#elif defined(MOZ_WIDGET_HAIKU)
++    if (!gfxPlatform::IsHeadless() && RenderCompositorHaikuSWGL::IsRequested()) {
++      return RenderCompositorHaikuSWGL::Create(aWidget, aError);
++    }
+ #elif defined(MOZ_WAYLAND)
+     // Some widgets on Wayland (D&D popups for instance) can't use native
+     // compositor due to system limitations.
+diff -ruN a/gfx/webrender_bindings/RenderCompositorHaikuSWGL.cpp b/gfx/webrender_bindings/RenderCompositorHaikuSWGL.cpp
+--- a/gfx/webrender_bindings/RenderCompositorHaikuSWGL.cpp	1969-12-31 19:00:00.000000000 -0500
++++ b/gfx/webrender_bindings/RenderCompositorHaikuSWGL.cpp	2026-12-04 09:27:44.681101380 -0500
+@@ -0,0 +1,1067 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
++
++#include "RenderCompositorHaikuSWGL.h"
++
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <algorithm>
++#include <cmath>
++
++#include "prthread.h"
++#include "mozilla/Monitor.h"
++#include "mozilla/gfx/Logging.h"
++#include "mozilla/UniquePtrExtensions.h"
++#include "RenderTextureHost.h"
++#include "RenderTextureHostSWGL.h"
++#include "RenderThread.h"
++#include "mozilla/widget/CompositorWidget.h"
++
++namespace mozilla {
++using namespace gfx;
++
++namespace wr {
++
++// Fork/join helper: runs aFn(aCtx, band, bandCount) on the caller plus
++// mThreadCount worker threads.
++class HaikuBandPool {
++ public:
++  typedef void (*BandFn)(void* aCtx, int aBand, int aBandCount);
++
++  explicit HaikuBandPool(int aThreadCount)
++      : mMonitor("HaikuBandPool::mMonitor") {
++    for (int i = 0; i < aThreadCount; i++) {
++      PRThread* thread =
++          PR_CreateThread(PR_USER_THREAD, ThreadMain, this, PR_PRIORITY_NORMAL,
++                          PR_GLOBAL_THREAD, PR_JOINABLE_THREAD, 0);
++      if (!thread) {
++        break;
++      }
++      mThreads.push_back(thread);
++    }
++  }
++
++  ~HaikuBandPool() {
++    {
++      MonitorAutoLock lock(mMonitor);
++      mShutdown = true;
++      lock.NotifyAll();
++    }
++    for (PRThread* thread : mThreads) {
++      PR_JoinThread(thread);
++    }
++  }
++
++  int BandCount() const { return int(mThreads.size()) + 1; }
++
++  void Run(BandFn aFn, void* aCtx, int aBandCount) {
++    if (aBandCount <= 1 || mThreads.empty()) {
++      aFn(aCtx, 0, 1);
++      return;
++    }
++    aBandCount = std::min(aBandCount, BandCount());
++    {
++      MonitorAutoLock lock(mMonitor);
++      mFn = aFn;
++      mCtx = aCtx;
++      mBandCount = aBandCount;
++      mNextBand = 1;
++      mPending = aBandCount - 1;
++      lock.NotifyAll();
++    }
++    aFn(aCtx, 0, aBandCount);
++    MonitorAutoLock lock(mMonitor);
++    while (mPending > 0) {
++      lock.Wait();
++    }
++  }
++
++ private:
++  static void ThreadMain(void* aArg) {
++    PR_SetCurrentThreadName("NfComposite");
++    static_cast<HaikuBandPool*>(aArg)->Loop();
++  }
++
++  void Loop() {
++    MonitorAutoLock lock(mMonitor);
++    while (true) {
++      while (!mShutdown && mNextBand >= mBandCount) {
++        lock.Wait();
++      }
++      if (mShutdown) {
++        return;
++      }
++      int band = mNextBand++;
++      BandFn fn = mFn;
++      void* ctx = mCtx;
++      int count = mBandCount;
++      {
++        MonitorAutoUnlock unlock(mMonitor);
++        fn(ctx, band, count);
++      }
++      if (--mPending == 0) {
++        lock.NotifyAll();
++      }
++    }
++  }
++
++  Monitor mMonitor MOZ_UNANNOTATED;
++  std::vector<PRThread*> mThreads;
++  BandFn mFn = nullptr;
++  void* mCtx = nullptr;
++  int mBandCount = 0;
++  int mNextBand = 0;
++  int mPending = 0;
++  bool mShutdown = false;
++};
++
++namespace {
++
++struct YuvTables {
++  int32_t y[256];
++  int32_t rv[256];
++  int32_t gu[256];
++  int32_t gv[256];
++  int32_t bu[256];
++};
++
++constexpr int kClampOffset = 640;
++uint8_t sClamp[kClampOffset * 2 + 256];
++YuvTables sTables[3][2];  // [601/709/2020][narrow/full]
++bool sTablesReady = false;
++
++void InitYuvTables() {
++  if (sTablesReady) {
++    return;
++  }
++  for (int i = 0; i < int(sizeof(sClamp)); i++) {
++    int v = i - kClampOffset;
++    sClamp[i] = uint8_t(v < 0 ? 0 : (v > 255 ? 255 : v));
++  }
++  const double kr[3] = {0.299, 0.2126, 0.2627};
++  const double kb[3] = {0.114, 0.0722, 0.0593};
++  for (int m = 0; m < 3; m++) {
++    double kg = 1.0 - kr[m] - kb[m];
++    for (int full = 0; full < 2; full++) {
++      YuvTables& t = sTables[m][full];
++      double ys = full ? 1.0 : 255.0 / 219.0;
++      double cs = full ? 1.0 : 255.0 / 224.0;
++      for (int i = 0; i < 256; i++) {
++        double yv = (i - (full ? 0 : 16)) * ys;
++        double c = (i - 128) * cs;
++        t.y[i] = int32_t(lround(yv * 65536.0)) + 32768;
++        t.rv[i] = int32_t(lround(2.0 * (1.0 - kr[m]) * c * 65536.0));
++        t.bu[i] = int32_t(lround(2.0 * (1.0 - kb[m]) * c * 65536.0));
++        t.gu[i] =
++            int32_t(lround(-(2.0 * kb[m] * (1.0 - kb[m]) / kg) * c * 65536.0));
++        t.gv[i] =
++            int32_t(lround(-(2.0 * kr[m] * (1.0 - kr[m]) / kg) * c * 65536.0));
++      }
++    }
++  }
++  sTablesReady = true;
++}
++
++const YuvTables& TablesFor(YUVRangedColorSpace aSpace) {
++  switch (aSpace) {
++    case YUVRangedColorSpace::BT601_Narrow:
++      return sTables[0][0];
++    case YUVRangedColorSpace::BT601_Full:
++      return sTables[0][1];
++    case YUVRangedColorSpace::BT709_Full:
++      return sTables[1][1];
++    case YUVRangedColorSpace::BT2020_Narrow:
++    case YUVRangedColorSpace::BT2100_HLG_Narrow:
++    case YUVRangedColorSpace::BT2100_PQ_Narrow:
++      return sTables[2][0];
++    case YUVRangedColorSpace::BT2020_Full:
++    case YUVRangedColorSpace::BT2100_HLG_Full:
++    case YUVRangedColorSpace::BT2100_PQ_Full:
++      return sTables[2][1];
++    default:
++      return sTables[1][0];
++  }
++}
++
++inline uint32_t YuvPixel(const YuvTables& aT, int aY, int32_t aR, int32_t aG,
++                         int32_t aB) {
++  int32_t y = aT.y[aY];
++  const uint8_t* c = sClamp + kClampOffset;
++  return 0xff000000u | (uint32_t(c[(y + aR) >> 16]) << 16) |
++         (uint32_t(c[(y + aG) >> 16]) << 8) | uint32_t(c[(y + aB) >> 16]);
++}
++
++inline uint32_t Over(uint32_t aSrc, uint32_t aDst) {
++  uint32_t a = aSrc >> 24;
++  if (a == 255) {
++    return aSrc;
++  }
++  if (a == 0) {
++    return aDst;
++  }
++  uint32_t ia = 255 - a;
++  uint32_t rb = (aDst & 0x00ff00ffu) * ia;
++  uint32_t ag = ((aDst >> 8) & 0x00ff00ffu) * ia;
++  rb = ((rb + 0x00800080u + ((rb >> 8) & 0x00ff00ffu)) >> 8) & 0x00ff00ffu;
++  ag = (ag + 0x00800080u + ((ag >> 8) & 0x00ff00ffu)) & 0xff00ff00u;
++  return aSrc + (rb | ag);
++}
++
++void FillRect(uint8_t* aDst, int32_t aStride, const IntPoint& aOrigin,
++              const IntRect& aRect, uint32_t aPixel) {
++  for (int32_t y = aRect.y; y < aRect.YMost(); y++) {
++    uint32_t* row = reinterpret_cast<uint32_t*>(
++        aDst + (y - aOrigin.y) * aStride + (aRect.x - aOrigin.x) * 4);
++    std::fill_n(row, aRect.width, aPixel);
++  }
++}
++
++bool NearlyOne(float aScale) { return std::fabs(aScale - 1.0f) < 1e-4f; }
++
++}  // namespace
++
++struct RenderCompositorHaikuSWGL::ExternalPlanes {
++  // planes: 3 = I420, 2 = NV12 (interleaved CbCr), 1 = BGRA
++  int mPlanes = 0;
++  const uint8_t* mData[3] = {nullptr, nullptr, nullptr};
++  int32_t mStride[3] = {0, 0, 0};
++  IntSize mSize[3];
++  const YuvTables* mTables = nullptr;
++  bool mOpaque = true;
++};
++
++namespace {
++
++struct YuvJob {
++  const RenderCompositorHaikuSWGL::ExternalPlanes* mPlanes;
++  uint8_t* mDst;
++  int32_t mDstStride;
++  IntPoint mDstOrigin;
++  IntRect mDraw;      // device pixels to write
++  IntRect mDest;      // device rect of the whole image
++  bool mLinear;
++  const int32_t* mSrcX;   // per mDraw column: luma x (16.16)
++  const int32_t* mSrcCx;  // per mDraw column: chroma x index
++};
++
++template <bool kNV12>
++void YuvBand(void* aCtx, int aBand, int aBandCount) {
++  const YuvJob& job = *static_cast<YuvJob*>(aCtx);
++  const auto& p = *job.mPlanes;
++  const YuvTables& t = *p.mTables;
++  int32_t rows = job.mDraw.height;
++  int32_t y0 = job.mDraw.y + rows * aBand / aBandCount;
++  int32_t y1 = job.mDraw.y + rows * (aBand + 1) / aBandCount;
++  int32_t imgW = p.mSize[0].width;
++  int32_t imgH = p.mSize[0].height;
++  int32_t cH = p.mSize[1].height;
++  bool unscaled = job.mDest.width == imgW && job.mDest.height == imgH;
++  int64_t stepY = (int64_t(imgH) << 16) / job.mDest.height;
++
++  for (int32_t y = y0; y < y1; y++) {
++    uint32_t* out = reinterpret_cast<uint32_t*>(
++        job.mDst + (y - job.mDstOrigin.y) * job.mDstStride +
++        (job.mDraw.x - job.mDstOrigin.x) * 4);
++    int32_t sy16 = int32_t((int64_t(y - job.mDest.y) * stepY) +
++                           (stepY >> 1) - 32768);
++    if (sy16 < 0) {
++      sy16 = 0;
++    }
++    int32_t sy = std::min(sy16 >> 16, imgH - 1);
++    int32_t sy1 = std::min(sy + 1, imgH - 1);
++    uint32_t fy = job.mLinear ? (uint32_t(sy16) >> 8) & 0xff : 0;
++    int32_t cy = std::min((unscaled ? (y - job.mDest.y) : sy) * cH / imgH,
++                          cH - 1);
++    const uint8_t* yRow0 = p.mData[0] + sy * p.mStride[0];
++    const uint8_t* yRow1 = p.mData[0] + sy1 * p.mStride[0];
++    const uint8_t* uRow = p.mData[1] + cy * p.mStride[1];
++    const uint8_t* vRow = kNV12 ? uRow + 1 : p.mData[2] + cy * p.mStride[2];
++
++    if (unscaled) {
++      int32_t sx = job.mDraw.x - job.mDest.x;
++      int32_t n = job.mDraw.width;
++      int32_t i = 0;
++      if (sx & 1) {
++        int32_t cx = sx >> 1;
++        int u = kNV12 ? uRow[cx * 2] : uRow[cx];
++        int v = kNV12 ? vRow[cx * 2] : vRow[cx];
++        out[i++] = YuvPixel(t, yRow0[sx], t.rv[v], t.gu[u] + t.gv[v], t.bu[u]);
++        sx++;
++      }
++      for (; i + 1 < n; i += 2, sx += 2) {
++        int32_t cx = sx >> 1;
++        int u = kNV12 ? uRow[cx * 2] : uRow[cx];
++        int v = kNV12 ? vRow[cx * 2] : vRow[cx];
++        int32_t r = t.rv[v], g = t.gu[u] + t.gv[v], b = t.bu[u];
++        out[i] = YuvPixel(t, yRow0[sx], r, g, b);
++        out[i + 1] = YuvPixel(t, yRow0[sx + 1], r, g, b);
++      }
++      if (i < n) {
++        int32_t cx = sx >> 1;
++        int u = kNV12 ? uRow[cx * 2] : uRow[cx];
++        int v = kNV12 ? vRow[cx * 2] : vRow[cx];
++        out[i] = YuvPixel(t, yRow0[sx], t.rv[v], t.gu[u] + t.gv[v], t.bu[u]);
++      }
++      continue;
++    }
++
++    for (int32_t i = 0; i < job.mDraw.width; i++) {
++      int32_t sx16 = job.mSrcX[i];
++      int32_t sx = sx16 >> 16;
++      int yv;
++      if (job.mLinear) {
++        int32_t sx1 = std::min(sx + 1, imgW - 1);
++        uint32_t fx = (uint32_t(sx16) >> 8) & 0xff;
++        uint32_t top = yRow0[sx] * (256 - fx) + yRow0[sx1] * fx;
++        uint32_t bot = yRow1[sx] * (256 - fx) + yRow1[sx1] * fx;
++        yv = int((top * (256 - fy) + bot * fy + 32768) >> 16);
++      } else {
++        yv = yRow0[sx];
++      }
++      int32_t cx = job.mSrcCx[i];
++      int u = kNV12 ? uRow[cx * 2] : uRow[cx];
++      int v = kNV12 ? vRow[cx * 2] : vRow[cx];
++      out[i] = YuvPixel(t, yv, t.rv[v], t.gu[u] + t.gv[v], t.bu[u]);
++    }
++  }
++}
++
++void BgraBand(void* aCtx, int aBand, int aBandCount) {
++  const YuvJob& job = *static_cast<YuvJob*>(aCtx);
++  const auto& p = *job.mPlanes;
++  int32_t rows = job.mDraw.height;
++  int32_t y0 = job.mDraw.y + rows * aBand / aBandCount;
++  int32_t y1 = job.mDraw.y + rows * (aBand + 1) / aBandCount;
++  int32_t imgH = p.mSize[0].height;
++  for (int32_t y = y0; y < y1; y++) {
++    uint32_t* out = reinterpret_cast<uint32_t*>(
++        job.mDst + (y - job.mDstOrigin.y) * job.mDstStride +
++        (job.mDraw.x - job.mDstOrigin.x) * 4);
++    int32_t sy = int32_t(int64_t(y - job.mDest.y) * imgH / job.mDest.height);
++    sy = std::clamp(sy, 0, imgH - 1);
++    const uint32_t* src =
++        reinterpret_cast<const uint32_t*>(p.mData[0] + sy * p.mStride[0]);
++    for (int32_t i = 0; i < job.mDraw.width; i++) {
++      uint32_t s = src[job.mSrcX[i] >> 16];
++      out[i] = p.mOpaque ? (s | 0xff000000u) : Over(s, out[i]);
++    }
++  }
++}
++
++}  // namespace
++
++/* static */
++bool RenderCompositorHaikuSWGL::IsRequested() {
++  const char* env = getenv("NETFARER_COMPOSITOR");
++  return env && !strcmp(env, "haiku");
++}
++
++/* static */
++UniquePtr<RenderCompositor> RenderCompositorHaikuSWGL::Create(
++    const RefPtr<widget::CompositorWidget>& aWidget, nsACString& aError) {
++  void* ctx = wr_swgl_create_context();
++  if (!ctx) {
++    gfxCriticalNote << "Failed SWGL context creation for WebRender";
++    return nullptr;
++  }
++  return MakeUnique<RenderCompositorHaikuSWGL>(aWidget, ctx);
++}
++
++RenderCompositorHaikuSWGL::RenderCompositorHaikuSWGL(
++    const RefPtr<widget::CompositorWidget>& aWidget, void* aContext)
++    : RenderCompositor(aWidget), mContext(aContext) {
++  InitYuvTables();
++  int threads = 2;
++  if (const char* env = getenv("NETFARER_COMPOSITOR_THREADS")) {
++    threads = std::clamp(atoi(env), 0, 7);
++  }
++  mPool = MakeUnique<HaikuBandPool>(threads);
++  const char* stats = getenv("NETFARER_COMPOSITOR_STATS");
++  mStats = stats && *stats && strcmp(stats, "0");
++  fprintf(stderr, "Netfarer: Haiku SWGL compositor on (%d bands)\n",
++          mPool->BandCount());
++}
++
++RenderCompositorHaikuSWGL::~RenderCompositorHaikuSWGL() {
++  mPool = nullptr;
++  mSurfaces.clear();
++  wr_swgl_destroy_context(mContext);
++}
++
++bool RenderCompositorHaikuSWGL::MakeCurrent() {
++  wr_swgl_make_current(mContext);
++  return true;
++}
++
++bool RenderCompositorHaikuSWGL::BeginFrame() {
++  mRenderWidgetSize = Some(mWidget->GetClientSize());
++  wr_swgl_make_current(mContext);
++  return true;
++}
++
++void RenderCompositorHaikuSWGL::CancelFrame() {
++  mRenderWidgetSize = Nothing();
++  mLayers.clear();
++}
++
++RenderedFrameId RenderCompositorHaikuSWGL::EndFrame(
++    const nsTArray<DeviceIntRect>& aDirtyRects) {
++  RenderedFrameId frameId = GetNextRenderFrameId();
++  mRenderWidgetSize = Nothing();
++  return frameId;
++}
++
++bool RenderCompositorHaikuSWGL::Resume() {
++  mFullDamage = true;
++  return true;
++}
++
++LayoutDeviceIntSize RenderCompositorHaikuSWGL::GetBufferSize() {
++  return mRenderWidgetSize ? mRenderWidgetSize.value()
++                           : mWidget->GetClientSize();
++}
++
++void RenderCompositorHaikuSWGL::GetCompositorCapabilities(
++    CompositorCapabilities* aCaps) {
++  aCaps->max_update_rects = 1;
++  // Tiles are retained here and HaikuView::Draw() repaints from the widget's
++  // front bitmap, so an expose does not need WebRender to re-rasterize.
++  aCaps->redraw_on_invalidation = false;
++}
++
++void RenderCompositorHaikuSWGL::CompositorBeginFrame() { mLayers.clear(); }
++
++void RenderCompositorHaikuSWGL::CreateSurface(wr::NativeSurfaceId aId,
++                                              wr::DeviceIntSize aTileSize,
++                                              bool aIsOpaque) {
++  Surface surface;
++  surface.mTileSize = IntSize(aTileSize.width, aTileSize.height);
++  surface.mIsOpaque = aIsOpaque;
++  mSurfaces[aId] = std::move(surface);
++}
++
++void RenderCompositorHaikuSWGL::CreateExternalSurface(wr::NativeSurfaceId aId,
++                                                      bool aIsOpaque) {
++  Surface surface;
++  surface.mIsOpaque = aIsOpaque;
++  surface.mIsExternal = true;
++  mSurfaces[aId] = std::move(surface);
++}
++
++void RenderCompositorHaikuSWGL::DestroySurface(NativeSurfaceId aId) {
++  auto it = mSurfaces.find(aId);
++  if (it == mSurfaces.end()) {
++    return;
++  }
++  if (mMappedSurface == &it->second) {
++    mMappedSurface = nullptr;
++    mMappedTile = nullptr;
++  }
++  mSurfaces.erase(it);
++}
++
++void RenderCompositorHaikuSWGL::CreateTile(wr::NativeSurfaceId aId, int32_t aX,
++                                           int32_t aY) {
++  auto it = mSurfaces.find(aId);
++  if (it == mSurfaces.end() || it->second.mIsExternal) {
++    return;
++  }
++  Surface& surface = it->second;
++  Tile tile;
++  size_t bytes = size_t(surface.mTileSize.width) * surface.mTileSize.height * 4;
++  tile.mPixels = MakeUniqueFallible<uint8_t[]>(bytes);
++  if (!tile.mPixels) {
++    gfxCriticalNote << "Haiku SWGL compositor: tile allocation failed";
++    return;
++  }
++  surface.mTiles[TileKey(aX, aY)] = std::move(tile);
++}
++
++void RenderCompositorHaikuSWGL::DestroyTile(wr::NativeSurfaceId aId,
++                                            int32_t aX, int32_t aY) {
++  auto it = mSurfaces.find(aId);
++  if (it == mSurfaces.end()) {
++    return;
++  }
++  auto tileIt = it->second.mTiles.find(TileKey(aX, aY));
++  if (tileIt == it->second.mTiles.end()) {
++    return;
++  }
++  if (mMappedTile == &tileIt->second) {
++    mMappedSurface = nullptr;
++    mMappedTile = nullptr;
++  }
++  if (!tileIt->second.mValidRect.IsEmpty()) {
++    for (const Layer& layer : mPrevLayers) {
++      if (layer.mId == aId) {
++        mDamage = mDamage.Union(
++            TileDeviceRect(it->second, layer, tileIt->first,
++                           tileIt->second.mValidRect)
++                .Intersect(layer.mClip));
++      }
++    }
++  }
++  it->second.mTiles.erase(tileIt);
++}
++
++void RenderCompositorHaikuSWGL::AttachExternalImage(
++    wr::NativeSurfaceId aId, wr::ExternalImageId aExternalImage) {
++  auto it = mSurfaces.find(aId);
++  if (it == mSurfaces.end() || !it->second.mIsExternal) {
++    return;
++  }
++  it->second.mImage = aExternalImage;
++  it->second.mHasImage = true;
++  it->second.mImageDirty = true;
++}
++
++void RenderCompositorHaikuSWGL::AddSurface(
++    wr::NativeSurfaceId aId, const wr::CompositorSurfaceTransform& aTransform,
++    wr::DeviceIntRect aClipRect, wr::ImageRendering aImageRendering,
++    wr::DeviceIntRect aRoundedClipRect, wr::ClipRadius aClipRadius) {
++  if (mSurfaces.find(aId) == mSurfaces.end()) {
++    return;
++  }
++  if (!mLoggedRoundedClip &&
++      (aClipRadius.top_left || aClipRadius.top_right ||
++       aClipRadius.bottom_left || aClipRadius.bottom_right)) {
++    mLoggedRoundedClip = true;
++    fprintf(stderr,
++            "Netfarer: Haiku SWGL compositor ignores a rounded clip\n");
++  }
++  Layer layer;
++  layer.mId = aId;
++  layer.mScaleX = aTransform.scale.x;
++  layer.mScaleY = aTransform.scale.y;
++  layer.mOffsetX = aTransform.offset.x;
++  layer.mOffsetY = aTransform.offset.y;
++  layer.mClip = IntRect(aClipRect.min.x, aClipRect.min.y, aClipRect.width(),
++                        aClipRect.height());
++  layer.mFilterLinear = aImageRendering == wr::ImageRendering::Auto;
++  mLayers.push_back(layer);
++}
++
++void RenderCompositorHaikuSWGL::StartCompositing(
++    wr::ColorF aClearColor, const wr::DeviceIntRect* aDirtyRects,
++    size_t aNumDirtyRects, const wr::DeviceIntRect* aOpaqueRects,
++    size_t aNumOpaqueRects) {
++  auto channel = [](float aV) {
++    return uint32_t(std::clamp(aV, 0.0f, 1.0f) * 255.0f + 0.5f);
++  };
++  float a = std::clamp(aClearColor.a, 0.0f, 1.0f);
++  mClearPixel = (channel(a) << 24) | (channel(aClearColor.r * a) << 16) |
++                (channel(aClearColor.g * a) << 8) | channel(aClearColor.b * a);
++  for (size_t i = 0; i < aNumDirtyRects; i++) {
++    const auto& r = aDirtyRects[i];
++    mDamage = mDamage.Union(
++        IntRect(r.min.x, r.min.y, r.width(), r.height()));
++  }
++}
++
++bool RenderCompositorHaikuSWGL::MapTile(wr::NativeTileId aId,
++                                        wr::DeviceIntRect aDirtyRect,
++                                        wr::DeviceIntRect aValidRect,
++                                        void** aData, int32_t* aStride) {
++  auto it = mSurfaces.find(aId.surface_id);
++  if (it == mSurfaces.end()) {
++    return false;
++  }
++  Surface& surface = it->second;
++  auto tileIt = surface.mTiles.find(TileKey(aId.x, aId.y));
++  if (tileIt == surface.mTiles.end() || !tileIt->second.mPixels) {
++    return false;
++  }
++  Tile& tile = tileIt->second;
++  IntRect valid(aValidRect.min.x, aValidRect.min.y, aValidRect.width(),
++                aValidRect.height());
++  valid = valid.Intersect(IntRect(IntPoint(), surface.mTileSize));
++  tile.mValidRect = valid;
++  int32_t stride = surface.mTileSize.width * 4;
++  *aData = tile.mPixels.get() + valid.y * stride + valid.x * 4;
++  *aStride = stride;
++  mMappedSurface = &surface;
++  mMappedTile = &tile;
++
++  IntRect dirty(aDirtyRect.min.x, aDirtyRect.min.y, aDirtyRect.width(),
++                aDirtyRect.height());
++  for (const Layer& layer : mLayers) {
++    if (layer.mId == aId.surface_id) {
++      mDamage = mDamage.Union(
++          TileDeviceRect(surface, layer, TileKey(aId.x, aId.y), dirty)
++              .Intersect(layer.mClip));
++    }
++  }
++  mStatTilesMapped++;
++  return true;
++}
++
++void RenderCompositorHaikuSWGL::UnmapTile() {
++  mMappedSurface = nullptr;
++  mMappedTile = nullptr;
++}
++
++IntRect RenderCompositorHaikuSWGL::TileDeviceRect(
++    const Surface& aSurface, const Layer& aLayer, const TileKey& aKey,
++    const IntRect& aLocalRect) const {
++  float x0 = float(aKey.mX * aSurface.mTileSize.width + aLocalRect.x);
++  float y0 = float(aKey.mY * aSurface.mTileSize.height + aLocalRect.y);
++  float x1 = x0 + aLocalRect.width;
++  float y1 = y0 + aLocalRect.height;
++  float dx0 = x0 * aLayer.mScaleX + aLayer.mOffsetX;
++  float dx1 = x1 * aLayer.mScaleX + aLayer.mOffsetX;
++  float dy0 = y0 * aLayer.mScaleY + aLayer.mOffsetY;
++  float dy1 = y1 * aLayer.mScaleY + aLayer.mOffsetY;
++  int32_t l = int32_t(std::floor(std::min(dx0, dx1)));
++  int32_t t = int32_t(std::floor(std::min(dy0, dy1)));
++  int32_t r = int32_t(std::ceil(std::max(dx0, dx1)));
++  int32_t b = int32_t(std::ceil(std::max(dy0, dy1)));
++  return IntRect(l, t, r - l, b - t);
++}
++
++bool RenderCompositorHaikuSWGL::ExternalImageSize(const Surface& aSurface,
++                                                  IntSize* aSize) {
++  if (!aSurface.mHasImage) {
++    return false;
++  }
++  RenderTextureHost* host =
++      RenderThread::Get()->GetRenderTexture(aSurface.mImage);
++  RenderTextureHostSWGL* swgl = host ? host->AsRenderTextureHostSWGL() : nullptr;
++  if (!swgl) {
++    return false;
++  }
++  RenderTextureHostSWGL::PlaneInfo plane(0);
++  if (!swgl->MapPlane(this, 0, plane)) {
++    return false;
++  }
++  swgl->UnmapPlanes();
++  *aSize = plane.mSize;
++  return !aSize->IsEmpty();
++}
++
++IntRect RenderCompositorHaikuSWGL::LayerBounds(const Layer& aLayer) {
++  auto it = mSurfaces.find(aLayer.mId);
++  if (it == mSurfaces.end()) {
++    return IntRect();
++  }
++  const Surface& surface = it->second;
++  IntRect bounds;
++  if (surface.mIsExternal) {
++    IntSize size;
++    if (ExternalImageSize(surface, &size)) {
++      bounds = TileDeviceRect(surface, aLayer, TileKey(0, 0),
++                              IntRect(IntPoint(), size));
++    }
++  } else {
++    for (const auto& entry : surface.mTiles) {
++      if (!entry.second.mValidRect.IsEmpty()) {
++        bounds = bounds.Union(TileDeviceRect(surface, aLayer, entry.first,
++                                             entry.second.mValidRect));
++      }
++    }
++  }
++  return bounds.Intersect(aLayer.mClip);
++}
++
++void RenderCompositorHaikuSWGL::CompositorEndFrame() {
++  LayoutDeviceIntSize size = GetBufferSize();
++  IntRect window(0, 0, size.width, size.height);
++  if (window.IsEmpty()) {
++    mLayers.clear();
++    return;
++  }
++
++  for (Layer& layer : mLayers) {
++    layer.mBounds = LayerBounds(layer);
++    auto it = mSurfaces.find(layer.mId);
++    if (it != mSurfaces.end() && it->second.mImageDirty) {
++      mDamage = mDamage.Union(layer.mBounds);
++      it->second.mImageDirty = false;
++    }
++  }
++
++  // Layers that appeared, vanished, moved or changed clip since the last
++  // present damage both their old and new bounds.
++  for (const Layer& layer : mLayers) {
++    const Layer* prev = nullptr;
++    for (const Layer& p : mPrevLayers) {
++      if (p.mId == layer.mId) {
++        prev = &p;
++        break;
++      }
++    }
++    if (!prev || !prev->mBounds.IsEqualEdges(layer.mBounds) ||
++        prev->mScaleX != layer.mScaleX || prev->mScaleY != layer.mScaleY ||
++        prev->mOffsetX != layer.mOffsetX || prev->mOffsetY != layer.mOffsetY) {
++      mDamage = mDamage.Union(layer.mBounds);
++      if (prev) {
++        mDamage = mDamage.Union(prev->mBounds);
++      }
++    }
++  }
++  for (const Layer& p : mPrevLayers) {
++    bool found = false;
++    for (const Layer& layer : mLayers) {
++      if (layer.mId == p.mId) {
++        found = true;
++        break;
++      }
++    }
++    if (!found) {
++      mDamage = mDamage.Union(p.mBounds);
++    }
++  }
++  if (mPrevLayers.size() != mLayers.size()) {
++    mDamage = mDamage.Union(window);
++  } else {
++    for (size_t i = 0; i < mLayers.size(); i++) {
++      if (!(mLayers[i].mId == mPrevLayers[i].mId)) {
++        mDamage = mDamage.Union(window);
++        break;
++      }
++    }
++  }
++
++  if (mFullDamage || mLastPresentSize != window.Size()) {
++    mDamage = window;
++    mFullDamage = false;
++  }
++
++  mStatFrames++;
++  IntRect damage = mDamage.Intersect(window);
++  if (!damage.IsEmpty()) {
++    Present(damage);
++    mLastPresentSize = window.Size();
++    mDamage = IntRect();
++  }
++  mPrevLayers = mLayers;
++  ReportStats();
++}
++
++void RenderCompositorHaikuSWGL::Present(const IntRect& aDamage) {
++  TimeStamp start = TimeStamp::Now();
++  LayoutDeviceIntRegion region(
++      LayoutDeviceIntRect(aDamage.x, aDamage.y, aDamage.width, aDamage.height));
++  RefPtr<DrawTarget> dt = mWidget->StartRemoteDrawingInRegion(region);
++  if (!dt) {
++    mFullDamage = true;
++    return;
++  }
++  uint8_t* data = nullptr;
++  IntSize size;
++  int32_t stride = 0;
++  SurfaceFormat format = SurfaceFormat::UNKNOWN;
++  if (dt->LockBits(&data, &size, &stride, &format) &&
++      (format == SurfaceFormat::B8G8R8A8 ||
++       format == SurfaceFormat::B8G8R8X8)) {
++    IntPoint origin =
++        size == aDamage.Size() ? aDamage.TopLeft() : IntPoint(0, 0);
++    IntRect damage =
++        aDamage.Intersect(IntRect(origin, IntSize(size.width, size.height)));
++    CompositeInto(data, stride, origin, damage);
++    dt->ReleaseBits(data);
++  } else {
++    if (data) {
++      dt->ReleaseBits(data);
++    }
++    RefPtr<DataSourceSurface> surf = Factory::CreateDataSourceSurface(
++        aDamage.Size(), SurfaceFormat::B8G8R8A8);
++    DataSourceSurface::MappedSurface map = {nullptr, 0};
++    if (surf && surf->Map(DataSourceSurface::READ_WRITE, &map)) {
++      CompositeInto(map.mData, map.mStride, aDamage.TopLeft(), aDamage);
++      surf->Unmap();
++      IntPoint dst = dt->GetSize() == aDamage.Size() ? IntPoint(0, 0)
++                                                    : aDamage.TopLeft();
++      dt->CopySurface(surf, IntRect(IntPoint(), aDamage.Size()), dst);
++    }
++  }
++  dt->Flush();
++  TimeStamp composed = TimeStamp::Now();
++  mWidget->EndRemoteDrawingInRegion(dt, region);
++  if (mStats) {
++    mStatPresents++;
++    mStatDamagePixels += uint64_t(aDamage.width) * aDamage.height;
++    mStatCompositeMs += (composed - start).ToMilliseconds();
++    mStatPresentMs += (TimeStamp::Now() - composed).ToMilliseconds();
++  }
++}
++
++void RenderCompositorHaikuSWGL::CompositeInto(uint8_t* aDst,
++                                              int32_t aDstStride,
++                                              const IntPoint& aDstOrigin,
++                                              const IntRect& aDamage) {
++  if (aDamage.IsEmpty()) {
++    return;
++  }
++  // Opaque external surfaces (video) hide whatever lies under them.
++  std::vector<IntRect> occluders(mLayers.size());
++  bool damageCovered = false;
++  for (size_t i = 0; i < mLayers.size(); i++) {
++    auto it = mSurfaces.find(mLayers[i].mId);
++    if (it != mSurfaces.end() && it->second.mIsExternal &&
++        it->second.mIsOpaque) {
++      occluders[i] = mLayers[i].mBounds;
++      if (occluders[i].Contains(aDamage)) {
++        damageCovered = true;
++      }
++    }
++  }
++  if (!damageCovered) {
++    FillRect(aDst, aDstStride, aDstOrigin, aDamage, mClearPixel);
++  }
++
++  std::vector<IntRect> above;
++  for (size_t i = 0; i < mLayers.size(); i++) {
++    const Layer& layer = mLayers[i];
++    auto it = mSurfaces.find(layer.mId);
++    if (it == mSurfaces.end()) {
++      continue;
++    }
++    IntRect damage = aDamage.Intersect(layer.mBounds);
++    if (damage.IsEmpty()) {
++      continue;
++    }
++    above.clear();
++    for (size_t j = i + 1; j < mLayers.size(); j++) {
++      if (!occluders[j].IsEmpty()) {
++        above.push_back(occluders[j]);
++      }
++    }
++    bool hidden = false;
++    for (const IntRect& r : above) {
++      if (r.Contains(damage)) {
++        hidden = true;
++        break;
++      }
++    }
++    if (hidden) {
++      continue;
++    }
++    if (it->second.mIsExternal) {
++      CompositeExternal(it->second, layer, aDst, aDstStride, aDstOrigin,
++                        damage);
++    } else {
++      CompositeTiles(it->second, layer, aDst, aDstStride, aDstOrigin, damage,
++                     above);
++    }
++  }
++}
++
++void RenderCompositorHaikuSWGL::CompositeTiles(
++    const Surface& aSurface, const Layer& aLayer, uint8_t* aDst,
++    int32_t aDstStride, const IntPoint& aDstOrigin, const IntRect& aDamage,
++    const std::vector<IntRect>& aOccluders) {
++  bool unscaled = NearlyOne(aLayer.mScaleX) && NearlyOne(aLayer.mScaleY);
++  int32_t tileStride = aSurface.mTileSize.width * 4;
++  for (const auto& entry : aSurface.mTiles) {
++    const Tile& tile = entry.second;
++    if (tile.mValidRect.IsEmpty() || !tile.mPixels) {
++      continue;
++    }
++    IntRect dest = TileDeviceRect(aSurface, aLayer, entry.first, tile.mValidRect);
++    IntRect draw = dest.Intersect(aDamage);
++    if (draw.IsEmpty()) {
++      continue;
++    }
++    bool hidden = false;
++    for (const IntRect& r : aOccluders) {
++      if (r.Contains(draw)) {
++        hidden = true;
++        break;
++      }
++    }
++    if (hidden) {
++      continue;
++    }
++    const uint8_t* src = tile.mPixels.get() + tile.mValidRect.y * tileStride +
++                         tile.mValidRect.x * 4;
++    for (int32_t y = draw.y; y < draw.YMost(); y++) {
++      uint32_t* out = reinterpret_cast<uint32_t*>(
++          aDst + (y - aDstOrigin.y) * aDstStride + (draw.x - aDstOrigin.x) * 4);
++      if (unscaled) {
++        const uint32_t* in = reinterpret_cast<const uint32_t*>(
++            src + (y - dest.y) * tileStride + (draw.x - dest.x) * 4);
++        if (aSurface.mIsOpaque) {
++          memcpy(out, in, size_t(draw.width) * 4);
++        } else {
++          for (int32_t i = 0; i < draw.width; i++) {
++            out[i] = Over(in[i], out[i]);
++          }
++        }
++        continue;
++      }
++      int32_t sy = int32_t((y + 0.5f - dest.y) / std::fabs(aLayer.mScaleY));
++      sy = std::clamp(sy, 0, tile.mValidRect.height - 1);
++      const uint32_t* in =
++          reinterpret_cast<const uint32_t*>(src + sy * tileStride);
++      for (int32_t i = 0; i < draw.width; i++) {
++        int32_t sx = int32_t((draw.x + i + 0.5f - dest.x) /
++                             std::fabs(aLayer.mScaleX));
++        sx = std::clamp(sx, 0, tile.mValidRect.width - 1);
++        out[i] = aSurface.mIsOpaque ? in[sx] : Over(in[sx], out[i]);
++      }
++    }
++  }
++}
++
++void RenderCompositorHaikuSWGL::CompositeExternal(
++    const Surface& aSurface, const Layer& aLayer, uint8_t* aDst,
++    int32_t aDstStride, const IntPoint& aDstOrigin, const IntRect& aDamage) {
++  if (!aSurface.mHasImage) {
++    return;
++  }
++  TimeStamp start = TimeStamp::Now();
++  RenderTextureHost* host =
++      RenderThread::Get()->GetRenderTexture(aSurface.mImage);
++  RenderTextureHostSWGL* swgl = host ? host->AsRenderTextureHostSWGL() : nullptr;
++  if (!swgl) {
++    return;
++  }
++
++  ExternalPlanes planes;
++  SurfaceFormat format = swgl->GetFormat();
++  gfx::ColorDepth depth = swgl->GetColorDepth();
++  switch (format) {
++    case SurfaceFormat::YUV420:
++      planes.mPlanes = 3;
++      break;
++    case SurfaceFormat::NV12:
++      planes.mPlanes = 2;
++      break;
++    case SurfaceFormat::B8G8R8A8:
++      planes.mPlanes = 1;
++      planes.mOpaque = aSurface.mIsOpaque;
++      break;
++    case SurfaceFormat::B8G8R8X8:
++      planes.mPlanes = 1;
++      break;
++    default:
++      break;
++  }
++  if (!planes.mPlanes || (planes.mPlanes > 1 && depth != gfx::ColorDepth::COLOR_8) ||
++      int(swgl->GetPlaneCount()) != planes.mPlanes) {
++    if (!mLoggedFormat) {
++      mLoggedFormat = true;
++      fprintf(stderr,
++              "Netfarer: Haiku SWGL compositor cannot draw external format %d "
++              "depth %d; filling grey\n",
++              int(format), int(depth));
++    }
++    FillRect(aDst, aDstStride, aDstOrigin, aDamage, 0xff404040u);
++    return;
++  }
++  for (int i = 0; i < planes.mPlanes; i++) {
++    RenderTextureHostSWGL::PlaneInfo info(0);
++    if (!swgl->MapPlane(this, uint8_t(i), info) || !info.mData) {
++      swgl->UnmapPlanes();
++      return;
++    }
++    planes.mData[i] = static_cast<const uint8_t*>(info.mData);
++    planes.mStride[i] = info.mStride;
++    planes.mSize[i] = info.mSize;
++  }
++  if (planes.mPlanes > 1) {
++    planes.mTables = &TablesFor(swgl->GetYUVColorSpace());
++    if (planes.mSize[1].IsEmpty()) {
++      swgl->UnmapPlanes();
++      return;
++    }
++  }
++
++  IntSize imgSize = planes.mSize[0];
++  IntRect dest =
++      TileDeviceRect(aSurface, aLayer, TileKey(0, 0), IntRect(IntPoint(), imgSize));
++  IntRect draw = dest.Intersect(aDamage);
++  if (draw.IsEmpty() || imgSize.IsEmpty()) {
++    swgl->UnmapPlanes();
++    return;
++  }
++
++  std::vector<int32_t> srcX(draw.width);
++  std::vector<int32_t> srcCx(draw.width);
++  int64_t stepX = (int64_t(imgSize.width) << 16) / dest.width;
++  int32_t cW = planes.mPlanes > 1 ? planes.mSize[1].width : 1;
++  for (int32_t i = 0; i < draw.width; i++) {
++    int64_t sx16 = int64_t(draw.x + i - dest.x) * stepX + (stepX >> 1);
++    if (aLayer.mFilterLinear && planes.mPlanes > 1) {
++      sx16 -= 32768;
++    }
++    sx16 = std::clamp<int64_t>(sx16, 0, (int64_t(imgSize.width) << 16) - 1);
++    srcX[i] = int32_t(sx16);
++    int32_t center = int32_t((int64_t(draw.x + i - dest.x) * stepX +
++                              (stepX >> 1)) >> 16);
++    srcCx[i] = std::min(center * cW / imgSize.width, cW - 1);
++  }
++
++  YuvJob job{&planes,   aDst,
++             aDstStride, aDstOrigin,
++             draw,      dest,
++             aLayer.mFilterLinear && (dest.width != imgSize.width ||
++                                      dest.height != imgSize.height),
++             srcX.data(), srcCx.data()};
++  int bands = std::max(1, std::min(mPool->BandCount(), draw.height / 32));
++  if (planes.mPlanes == 3) {
++    mPool->Run(YuvBand<false>, &job, bands);
++  } else if (planes.mPlanes == 2) {
++    mPool->Run(YuvBand<true>, &job, bands);
++  } else {
++    mPool->Run(BgraBand, &job, bands);
++  }
++  swgl->UnmapPlanes();
++
++  if (mStats) {
++    mStatVideoPixels += uint64_t(draw.width) * draw.height;
++    mStatVideoMs += (TimeStamp::Now() - start).ToMilliseconds();
++  }
++}
++
++bool RenderCompositorHaikuSWGL::MaybeReadback(
++    const IntSize& aReadbackSize, const wr::ImageFormat& aReadbackFormat,
++    const Range<uint8_t>& aReadbackBuffer, bool* aNeedsYFlip) {
++  if (aReadbackFormat != wr::ImageFormat::BGRA8 ||
++      aReadbackBuffer.length() <
++          size_t(aReadbackSize.width) * aReadbackSize.height * 4) {
++    return false;
++  }
++  for (Layer& layer : mPrevLayers) {
++    layer.mBounds = LayerBounds(layer);
++  }
++  std::swap(mLayers, mPrevLayers);
++  CompositeInto(aReadbackBuffer.begin().get(), aReadbackSize.width * 4,
++                IntPoint(0, 0), IntRect(IntPoint(), aReadbackSize));
++  std::swap(mLayers, mPrevLayers);
++  if (aNeedsYFlip) {
++    *aNeedsYFlip = false;
++  }
++  return true;
++}
++
++void RenderCompositorHaikuSWGL::ReportStats() {
++  if (!mStats) {
++    return;
++  }
++  if (mStatStart.IsNull()) {
++    mStatStart = TimeStamp::Now();
++  }
++  double secs = (TimeStamp::Now() - mStatStart).ToSeconds();
++  if (secs < 2.0) {
++    return;
++  }
++  uint32_t p = std::max(mStatPresents, 1u);
++  fprintf(stderr,
++          "Netfarer compositor: %.1f frames/s, %.1f presents/s, damage %llu "
++          "px/present, video %llu px/present, composite %.1f ms (video %.1f), "
++          "present %.1f ms, tiles mapped %u\n",
++          mStatFrames / secs, mStatPresents / secs,
++          (unsigned long long)(mStatDamagePixels / p),
++          (unsigned long long)(mStatVideoPixels / p), mStatCompositeMs / p,
++          mStatVideoMs / p, mStatPresentMs / p, mStatTilesMapped);
++  mStatFrames = mStatPresents = mStatTilesMapped = 0;
++  mStatDamagePixels = mStatVideoPixels = 0;
++  mStatCompositeMs = mStatVideoMs = mStatPresentMs = 0;
++  mStatStart = TimeStamp::Now();
++}
++
++}  // namespace wr
++}  // namespace mozilla
+diff -ruN a/gfx/webrender_bindings/RenderCompositorHaikuSWGL.h b/gfx/webrender_bindings/RenderCompositorHaikuSWGL.h
+--- a/gfx/webrender_bindings/RenderCompositorHaikuSWGL.h	1969-12-31 19:00:00.000000000 -0500
++++ b/gfx/webrender_bindings/RenderCompositorHaikuSWGL.h	2026-12-04 09:27:44.681101380 -0500
+@@ -0,0 +1,222 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
++
++// Beacon/Netfarer: software WebRender compositor for Haiku that runs SWGL in
++// "native compositor" mode. SWGL only rasterizes picture-cache tiles (into
++// buffers owned by this class). Composition is done here on the CPU:
++//   - opaque tiles are row memcpy, transparent tiles a plain integer OVER,
++//   - external YUV surfaces (video) are converted with a table-driven
++//     YUV->BGRA converter split over a few worker threads,
++// then the damage rect is handed to the widget's existing
++// Start/EndRemoteDrawingInRegion present path (HaikuWindowBuffer).
++//
++// This removes the SwComposite thread and keeps video pixels out of SWGL,
++// whose SIMD emulation is scalar on riscv64 without the V extension.
++// See netfarer-pub_v1/docs/VIDEO-PRESENT-PLAN.md for the staged plan
++// (next stages: video drawn by app_server from its own BBitmap, then a
++// B_BITMAP_WILL_OVERLAY overlay when the accelerant offers one).
++//
++// Opt-in for now: NETFARER_COMPOSITOR=haiku in the environment.
++
++#ifndef MOZILLA_GFX_RENDERCOMPOSITOR_HAIKU_SWGL_H
++#define MOZILLA_GFX_RENDERCOMPOSITOR_HAIKU_SWGL_H
++
++#include <unordered_map>
++#include <vector>
++
++#include "mozilla/HashFunctions.h"
++#include "mozilla/TimeStamp.h"
++#include "mozilla/UniquePtr.h"
++#include "mozilla/gfx/2D.h"
++#include "mozilla/webrender/RenderCompositor.h"
++
++namespace mozilla {
++namespace wr {
++
++class HaikuBandPool;
++
++class RenderCompositorHaikuSWGL final : public RenderCompositor {
++ public:
++  // True when the environment asks for this compositor.
++  static bool IsRequested();
++
++  static UniquePtr<RenderCompositor> Create(
++      const RefPtr<widget::CompositorWidget>& aWidget, nsACString& aError);
++
++  RenderCompositorHaikuSWGL(const RefPtr<widget::CompositorWidget>& aWidget,
++                            void* aContext);
++  virtual ~RenderCompositorHaikuSWGL();
++
++  void* swgl() const override { return mContext; }
++  bool MakeCurrent() override;
++
++  bool BeginFrame() override;
++  void CancelFrame() override;
++  RenderedFrameId EndFrame(const nsTArray<DeviceIntRect>& aDirtyRects) override;
++
++  void Pause() override {}
++  bool Resume() override;
++
++  layers::WebRenderBackend BackendType() const override {
++    return layers::WebRenderBackend::SOFTWARE;
++  }
++  layers::WebRenderCompositor CompositorType() const override {
++    return layers::WebRenderCompositor::SOFTWARE;
++  }
++
++  bool SurfaceOriginIsTopLeft() override { return true; }
++  LayoutDeviceIntSize GetBufferSize() override;
++  bool SupportsExternalBufferTextures() const override { return true; }
++
++  // SwCompositor forwards surfaces/tiles to us instead of compositing them on
++  // its SwComposite thread.
++  bool ShouldUseNativeCompositor() override { return true; }
++  void GetCompositorCapabilities(CompositorCapabilities* aCaps) override;
++
++  // Interface for wr::Compositor (via SwCompositor)
++  void CompositorBeginFrame() override;
++  void CompositorEndFrame() override;
++  bool MapTile(wr::NativeTileId aId, wr::DeviceIntRect aDirtyRect,
++               wr::DeviceIntRect aValidRect, void** aData,
++               int32_t* aStride) override;
++  void UnmapTile() override;
++  void CreateSurface(wr::NativeSurfaceId aId, wr::DeviceIntSize aTileSize,
++                     bool aIsOpaque) override;
++  void CreateExternalSurface(wr::NativeSurfaceId aId, bool aIsOpaque) override;
++  void DestroySurface(NativeSurfaceId aId) override;
++  void CreateTile(wr::NativeSurfaceId aId, int32_t aX, int32_t aY) override;
++  void DestroyTile(wr::NativeSurfaceId aId, int32_t aX, int32_t aY) override;
++  void AttachExternalImage(wr::NativeSurfaceId aId,
++                           wr::ExternalImageId aExternalImage) override;
++  void AddSurface(wr::NativeSurfaceId aId,
++                  const wr::CompositorSurfaceTransform& aTransform,
++                  wr::DeviceIntRect aClipRect,
++                  wr::ImageRendering aImageRendering,
++                  wr::DeviceIntRect aRoundedClipRect,
++                  wr::ClipRadius aClipRadius) override;
++  void StartCompositing(wr::ColorF aClearColor,
++                        const wr::DeviceIntRect* aDirtyRects,
++                        size_t aNumDirtyRects,
++                        const wr::DeviceIntRect* aOpaqueRects,
++                        size_t aNumOpaqueRects) override;
++
++  bool MaybeReadback(const gfx::IntSize& aReadbackSize,
++                     const wr::ImageFormat& aReadbackFormat,
++                     const Range<uint8_t>& aReadbackBuffer,
++                     bool* aNeedsYFlip) override;
++
++  struct ExternalPlanes;
++
++ private:
++  struct TileKey {
++    TileKey(int32_t aX, int32_t aY) : mX(aX), mY(aY) {}
++    bool operator==(const TileKey& aOther) const {
++      return mX == aOther.mX && mY == aOther.mY;
++    }
++    int32_t mX;
++    int32_t mY;
++  };
++  struct TileKeyHashFn {
++    std::size_t operator()(const TileKey& aKey) const {
++      return HashGeneric(aKey.mX, aKey.mY);
++    }
++  };
++  struct SurfaceIdHashFn {
++    std::size_t operator()(const wr::NativeSurfaceId& aId) const {
++      return HashGeneric(wr::AsUint64(aId));
++    }
++  };
++
++  struct Tile {
++    // BGRA premultiplied, mTileSize.width * 4 bytes per row.
++    UniquePtr<uint8_t[]> mPixels;
++    // Valid content, tile-local coordinates. Empty until first mapped.
++    gfx::IntRect mValidRect;
++  };
++
++  struct Surface {
++    gfx::IntSize mTileSize;
++    bool mIsOpaque = false;
++    bool mIsExternal = false;
++    std::unordered_map<TileKey, Tile, TileKeyHashFn> mTiles;
++    // External surfaces only.
++    bool mHasImage = false;
++    wr::ExternalImageId mImage = {0};
++    bool mImageDirty = false;
++  };
++
++  // One AddSurface() call: z-order is the order of mLayers.
++  struct Layer {
++    wr::NativeSurfaceId mId;
++    float mScaleX = 1.0f;
++    float mScaleY = 1.0f;
++    float mOffsetX = 0.0f;
++    float mOffsetY = 0.0f;
++    gfx::IntRect mClip;
++    bool mFilterLinear = true;
++    // Device bounds of everything the layer can touch (clip applied).
++    gfx::IntRect mBounds;
++  };
++
++  gfx::IntRect TileDeviceRect(const Surface& aSurface, const Layer& aLayer,
++                              const TileKey& aKey,
++                              const gfx::IntRect& aLocalRect) const;
++  gfx::IntRect LayerBounds(const Layer& aLayer);
++  bool ExternalImageSize(const Surface& aSurface, gfx::IntSize* aSize);
++
++  // Composite every layer of mLayers that touches aDamage into aDst, a BGRA
++  // buffer whose first pixel is device pixel aDstOrigin.
++  void CompositeInto(uint8_t* aDst, int32_t aDstStride,
++                     const gfx::IntPoint& aDstOrigin,
++                     const gfx::IntRect& aDamage);
++  void CompositeTiles(const Surface& aSurface, const Layer& aLayer,
++                      uint8_t* aDst, int32_t aDstStride,
++                      const gfx::IntPoint& aDstOrigin,
++                      const gfx::IntRect& aDamage,
++                      const std::vector<gfx::IntRect>& aOccluders);
++  void CompositeExternal(const Surface& aSurface, const Layer& aLayer,
++                         uint8_t* aDst, int32_t aDstStride,
++                         const gfx::IntPoint& aDstOrigin,
++                         const gfx::IntRect& aDamage);
++
++  void Present(const gfx::IntRect& aDamage);
++  void ReportStats();
++
++  void* mContext = nullptr;
++  Maybe<LayoutDeviceIntSize> mRenderWidgetSize;
++  gfx::IntSize mLastPresentSize;
++
++  std::unordered_map<wr::NativeSurfaceId, Surface, SurfaceIdHashFn> mSurfaces;
++  std::vector<Layer> mLayers;      // this frame
++  std::vector<Layer> mPrevLayers;  // last presented frame
++
++  uint32_t mClearPixel = 0;
++  gfx::IntRect mDamage;  // accumulated until presented
++  bool mFullDamage = true;
++
++  // Tile currently mapped for SWGL.
++  Surface* mMappedSurface = nullptr;
++  Tile* mMappedTile = nullptr;
++
++  UniquePtr<HaikuBandPool> mPool;
++  bool mLoggedRoundedClip = false;
++  bool mLoggedFormat = false;
++
++  // NETFARER_COMPOSITOR_STATS=1
++  bool mStats = false;
++  uint32_t mStatFrames = 0;
++  uint32_t mStatPresents = 0;
++  uint64_t mStatDamagePixels = 0;
++  uint64_t mStatVideoPixels = 0;
++  uint32_t mStatTilesMapped = 0;
++  double mStatCompositeMs = 0;
++  double mStatVideoMs = 0;
++  double mStatPresentMs = 0;
++  TimeStamp mStatStart;
++};
++
++}  // namespace wr
++}  // namespace mozilla
++
++#endif  // MOZILLA_GFX_RENDERCOMPOSITOR_HAIKU_SWGL_H

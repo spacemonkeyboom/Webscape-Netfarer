@@ -1,0 +1,105 @@
+diff -ruN a/widget/haiku/HaikuWindowBuffer.cpp b/widget/haiku/HaikuWindowBuffer.cpp
+--- a/widget/haiku/HaikuWindowBuffer.cpp	2026-12-04 09:27:44.717102125 -0500
++++ b/widget/haiku/HaikuWindowBuffer.cpp	2026-12-04 09:27:44.721102207 -0500
+@@ -7,6 +7,7 @@
+ #include "nsWindow.h"
+ 
+ #include <algorithm>
++#include <cstdlib>
+ #include <cstring>
+ 
+ using namespace mozilla::gfx;
+@@ -16,7 +17,12 @@
+ HaikuWindowBuffer::HaikuWindowBuffer()
+     : mRenderingLock("HaikuWindowBuffer::mRenderingLock"),
+       mBackBitmap(nullptr),
+-      mFrontBitmap(nullptr) {}
++      mFrontBitmap(nullptr) {
++  const char* oneCopy = getenv("NETFARER_PRESENT_ONECOPY");
++  const char* flush = getenv("NETFARER_PRESENT_FLUSH");
++  mOneCopy = oneCopy && *oneCopy == '1';
++  mFlushOnly = flush && *flush == '1';
++}
+ 
+ HaikuWindowBuffer::~HaikuWindowBuffer() {
+   Destroy();
+@@ -82,6 +88,7 @@
+     }
+ 
+     delete oldBitmap;
++    mFullRedrawPending = true;
+   }
+ 
+   IntSize size(width, height);
+@@ -112,7 +119,17 @@
+     curWidth = int32_t(mBackBitmap->Bounds().Width()) + 1;
+     curHeight = int32_t(mBackBitmap->Bounds().Height()) + 1;
+ 
+-    if (!mFrontBitmap || mFrontBitmap->Bounds() != mBackBitmap->Bounds()) {
++    if (mOneCopy) {
++      if (mFrontBitmap) {
++        delete mFrontBitmap;
++        mFrontBitmap = nullptr;
++      }
++      dirtyRect = aInvalidRegion.GetBounds();
++      if (mFullRedrawPending) {
++        dirtyRect = LayoutDeviceIntRect(0, 0, curWidth, curHeight);
++      }
++      mFullRedrawPending = false;
++    } else if (!mFrontBitmap || mFrontBitmap->Bounds() != mBackBitmap->Bounds()) {
+       delete mFrontBitmap;
+       mFrontBitmap = new BBitmap(mBackBitmap->Bounds(), 0, B_RGBA32);
+       if (mFrontBitmap && mFrontBitmap->IsValid()) {
+@@ -154,12 +171,17 @@
+               dirtyRect.XMost() - 1, dirtyRect.YMost() - 1);
+       {
+         MutexAutoLock lock(mRenderingLock);
+-        if (mFrontBitmap && mFrontBitmap->IsValid()) {
+-          BRect bmpBounds = mFrontBitmap->Bounds();
++        BBitmap* source = mOneCopy ? mBackBitmap : mFrontBitmap;
++        if (source && source->IsValid()) {
++          BRect bmpBounds = source->Bounds();
+           BRect srcRect = r & bmpBounds;
+           if (srcRect.IsValid()) {
+-            aView->DrawBitmap(mFrontBitmap, srcRect, srcRect);
+-            aView->Sync();
++            aView->DrawBitmap(source, srcRect, srcRect);
++            if (mFlushOnly) {
++              aView->Flush();
++            } else {
++              aView->Sync();
++            }
+           }
+         }
+       }
+@@ -181,11 +203,12 @@
+ 
+   rgb_color bgColor = ui_color(B_PANEL_BACKGROUND_COLOR);
+ 
+-  if (mFrontBitmap && mFrontBitmap->IsValid()) {
+-    BRect bmpBounds = mFrontBitmap->Bounds();
++  BBitmap* source = mOneCopy ? mBackBitmap : mFrontBitmap;
++  if (source && source->IsValid()) {
++    BRect bmpBounds = source->Bounds();
+     BRect srcRect = aRect & bmpBounds;
+     if (srcRect.IsValid()) {
+-      aView->DrawBitmap(mFrontBitmap, srcRect, srcRect);
++      aView->DrawBitmap(source, srcRect, srcRect);
+     }
+   } else {
+     aView->SetHighColor(bgColor);
+diff -ruN a/widget/haiku/HaikuWindowBuffer.h b/widget/haiku/HaikuWindowBuffer.h
+--- a/widget/haiku/HaikuWindowBuffer.h	2026-12-04 09:27:44.717102125 -0500
++++ b/widget/haiku/HaikuWindowBuffer.h	2026-12-04 09:27:44.721102207 -0500
+@@ -43,6 +43,11 @@
+   mozilla::Mutex mRenderingLock;
+   BBitmap* mBackBitmap;
+   BBitmap* mFrontBitmap;
++  // NETFARER_PRESENT_ONECOPY=1: present and expose from mBackBitmap only.
++  bool mOneCopy;
++  // NETFARER_PRESENT_FLUSH=1: Flush() instead of Sync() after DrawBitmap.
++  bool mFlushOnly;
++  bool mFullRedrawPending = true;
+ };
+ 
+ }  // namespace mozilla::widget

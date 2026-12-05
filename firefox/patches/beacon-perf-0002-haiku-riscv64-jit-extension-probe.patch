@@ -1,0 +1,105 @@
+--- a/js/src/jit/riscv64/Architecture-riscv64.cpp
++++ b/js/src/jit/riscv64/Architecture-riscv64.cpp
+@@ -6,6 +6,9 @@
+ 
+ #if defined(__HAIKU__)
+ #  include <image.h>
++#  include <setjmp.h>
++#  include <signal.h>
++#  include <stdio.h>
+ #endif
+ 
+ #include "mozilla/TextUtils.h"
+@@ -306,6 +309,51 @@
+   return result;
+ }
+ 
++#if defined(__HAIKU__) && !defined(JS_SIMULATOR_RISCV64)
++// Beacon: Haiku has no riscv_hwprobe and user mode cannot read misa. Probe
++// each extension once by running one of its instructions and catching
++// SIGILL. JH7110 (SiFive U74: Orange Pi RV, VisionFive 2, Milk-V Mars) has
++// Zba and Zbb; Allwinner D1 (C906) has neither. Runs once, on the thread
++// that calls JS_Init, before any other threads use the JIT.
++static sigjmp_buf sProbeJmp;
++
++static void ProbeSigIll(int) { siglongjmp(sProbeJmp, 1); }
++
++static bool ProbeInstruction(void (*aProbe)()) {
++  struct sigaction sa = {};
++  struct sigaction old = {};
++  sa.sa_handler = ProbeSigIll;
++  sigemptyset(&sa.sa_mask);
++  if (sigaction(SIGILL, &sa, &old) != 0) {
++    return false;
++  }
++  bool ok = false;
++  if (sigsetjmp(sProbeJmp, 1) == 0) {
++    aProbe();
++    ok = true;
++  }
++  sigaction(SIGILL, &old, nullptr);
++  return ok;
++}
++
++// sh1add a0, a0, a0 (Zba)
++static void __attribute__((noinline)) ProbeZba() {
++  asm volatile(".insn r 0x33, 0x2, 0x10, a0, a0, a0" ::: "a0");
++}
++// min a0, a0, a0 (Zbb only, unlike andn which Zbkb also has)
++static void __attribute__((noinline)) ProbeZbb() {
++  asm volatile(".insn r 0x33, 0x4, 0x05, a0, a0, a0" ::: "a0");
++}
++// bset a0, a0, a0 (Zbs)
++static void __attribute__((noinline)) ProbeZbs() {
++  asm volatile(".insn r 0x33, 0x1, 0x14, a0, a0, a0" ::: "a0");
++}
++// czero.eqz a0, a0, a0 (Zicond)
++static void __attribute__((noinline)) ProbeZicond() {
++  asm volatile(".insn r 0x33, 0x5, 0x07, a0, a0, a0" ::: "a0");
++}
++#endif
++
+ static RVExtensions ComputeRVExtensions() {
+   RVExtensions extensions{};
+ 
+@@ -365,6 +413,19 @@
+       extensions += RVExtension::Zicond;
+     }
+   }
++#elif defined(__HAIKU__)
++  if (ProbeInstruction(ProbeZba)) {
++    extensions += RVExtension::Zba;
++  }
++  if (ProbeInstruction(ProbeZbb)) {
++    extensions += RVExtension::Zbb;
++  }
++  if (ProbeInstruction(ProbeZbs)) {
++    extensions += RVExtension::Zbs;
++  }
++  if (ProbeInstruction(ProbeZicond)) {
++    extensions += RVExtension::Zicond;
++  }
+ #endif
+ 
+   return extensions;
+@@ -389,6 +450,20 @@
+   actual += RVExtension::Initialized;
+ 
+   extensions = actual;
++
++#if defined(__HAIKU__)
++  // Beacon: NETFARER_JIT_INFO=1 prints the JIT backend state once per process.
++  if (const char* info = std::getenv("NETFARER_JIT_INFO");
++      info && *info == '1') {
++    fprintf(stderr,
++            "Netfarer JIT: riscv64 backend compiled in, ext zba=%d zbb=%d "
++            "zbs=%d zicond=%d (RISCV_EXT=rv64g turns them off)\n",
++            int(actual.contains(RVExtension::Zba)),
++            int(actual.contains(RVExtension::Zbb)),
++            int(actual.contains(RVExtension::Zbs)),
++            int(actual.contains(RVExtension::Zicond)));
++  }
++#endif
+ }
+ 
+ bool CPUFlagsHaveBeenComputed() { return RVFlags::IsInitialized(); }

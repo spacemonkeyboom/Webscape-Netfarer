@@ -1,0 +1,67 @@
+--- a/widget/haiku/HaikuApplication.cpp
++++ b/widget/haiku/HaikuApplication.cpp
+@@ -174,40 +174,17 @@
+     return true;
+   }
+ 
+-  if (sGeckoTerminatedSem >= B_OK) {
+-    delete_sem(sGeckoTerminatedSem);
+-  }
+-  sGeckoTerminatedSem = create_sem(0, "gecko_terminated_sem");
+-  if (sGeckoTerminatedSem < B_OK) {
+-    return false;
+-  }
+-
+-  sem_id checkSem = create_sem(0, "gecko_quit_check_sem");
+-  if (checkSem < B_OK) {
+-    delete_sem(sGeckoTerminatedSem);
+-    sGeckoTerminatedSem = B_BAD_SEM_ID;
+-    return false;
+-  }
+-
+-  bool allowedQuit = false;
+-  nsAppShell::DispatchQuit(checkSem, &allowedQuit);
+-
+-  status_t checkRes = acquire_sem_etc(checkSem, 1, B_RELATIVE_TIMEOUT, 5000000);
+-  delete_sem(checkSem);
+-
+-  if (checkRes != B_OK || !allowedQuit) {
+-    delete_sem(sGeckoTerminatedSem);
+-    sGeckoTerminatedSem = B_BAD_SEM_ID;
+-    return false;
+-  }
+-
+-  status_t termRes = acquire_sem_etc(sGeckoTerminatedSem, 1, B_RELATIVE_TIMEOUT, 5000000);
+-  if (sGeckoTerminatedSem >= B_OK) {
+-    delete_sem(sGeckoTerminatedSem);
+-    sGeckoTerminatedSem = B_BAD_SEM_ID;
+-  }
+-
+-  return (termRes == B_OK);
++  // Netfarer: ask Gecko to quit and keep the BApplication running. Gecko
++  // closes its windows, frees its BBitmaps and stops the compositor after
++  // nsAppShell::Run() has returned, and all of that needs the app_server
++  // link that this BApplication owns. Returning true here (the old code did
++  // once Run() returned) deleted the BApplication too early, and the parent
++  // MainThread then died in the debugger with "You need to have a valid
++  // app_server connection first!" (quit during a YouTube load, 2026-12-04).
++  // nsWidgetHaikuModuleDtor() -> HaikuApplication::Shutdown() ends this
++  // looper with _QUIT_, which does not come back through QuitRequested().
++  nsAppShell::DispatchQuit(B_BAD_SEM_ID, nullptr);
++  return false;
+ }
+ 
+ }  // namespace mozilla::widget
+--- a/widget/haiku/nsAppShell.cpp
++++ b/widget/haiku/nsAppShell.cpp
+@@ -244,7 +244,9 @@
+             mozilla::components::AppStartup::Service();
+         if (appStartup) {
+           appStartup->Quit(nsIAppStartup::eAttemptQuit, 0);
+-          *aAllowedQuit = true;
++          if (aAllowedQuit) {
++            *aAllowedQuit = true;
++          }
+         }
+         if (aCheckSem >= B_OK) {
+           release_sem(aCheckSem);

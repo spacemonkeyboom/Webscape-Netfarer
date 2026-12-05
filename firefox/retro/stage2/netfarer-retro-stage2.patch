@@ -1,0 +1,1083 @@
+diff -ruN a/browser/base/content/browser-main.js b/browser/base/content/browser-main.js
+--- a/browser/base/content/browser-main.js	2026-12-04 11:54:28.351405291 -0500
++++ b/browser/base/content/browser-main.js	2026-12-04 11:54:29.187419018 -0500
+@@ -8,6 +8,7 @@
+   Services.scriptloader.loadSubScript("chrome://browser/content/browser-init.js", this);
+   Services.scriptloader.loadSubScript("chrome://global/content/contentAreaUtils.js", this);
+   Services.scriptloader.loadSubScript("chrome://browser/content/browser-captivePortal.js", this);
++  Services.scriptloader.loadSubScript("chrome://browser/content/netfarer-retro.js", this);
+   if (AppConstants.MOZ_DATA_REPORTING) {
+     Services.scriptloader.loadSubScript("chrome://browser/content/browser-data-submission-info-bar.js", this);
+   }
+diff -ruN a/browser/base/content/browser-menubar.inc.xhtml b/browser/base/content/browser-menubar.inc.xhtml
+--- a/browser/base/content/browser-menubar.inc.xhtml	2026-12-04 11:54:28.443406802 -0500
++++ b/browser/base/content/browser-menubar.inc.xhtml	2026-12-04 11:54:29.187419018 -0500
+@@ -130,6 +130,8 @@
+                     command="cmd_CustomizeToolbars" data-l10n-id="menu-view-customize-toolbar2"/>
+         </menupopup>
+       </menu>
++      <!-- Netfarer: TODO move the label to Fluent (netfarer.ftl) before release -->
++      <menuitem id="menu_netfarerRetro" type="checkbox" label="Retro Interface" accesskey="R"/>
+       <menu id="viewSidebarMenuMenu" data-l10n-id="menu-view-sidebar">
+         <menupopup id="viewSidebarMenu"/>
+       </menu>
+diff -ruN a/browser/base/content/browser.xhtml b/browser/base/content/browser.xhtml
+--- a/browser/base/content/browser.xhtml	2026-12-04 11:54:28.579409035 -0500
++++ b/browser/base/content/browser.xhtml	2026-12-04 11:54:29.187419018 -0500
+@@ -57,6 +57,9 @@
+     rel="stylesheet"
+     href="chrome://global/content/resistfingerprinting/letterboxing.css"
+   />
++  <!-- Netfarer: Retro interface. Inert unless netfarer.retro.enabled (the
++       whole sheet sits in @media -moz-pref("netfarer.retro.enabled")). -->
++  <link rel="stylesheet" href="chrome://browser/skin/netfarer-retro/retro.css" />
+ 
+   <link rel="localization" href="branding/brand.ftl"/>
+   <link rel="localization" href="browser/allTabsMenu.ftl"/>
+diff -ruN a/browser/base/content/netfarer-retro.js b/browser/base/content/netfarer-retro.js
+--- a/browser/base/content/netfarer-retro.js	1969-12-31 19:00:00.000000000 -0500
++++ b/browser/base/content/netfarer-retro.js	2026-12-04 11:55:36.432536713 -0500
+@@ -0,0 +1,207 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
++
++/* Webscape Netfarer: Retro interface, built-in (stage 2 DRAFT, not built).
++ * Same per-window code as stage 1 (local-build/nf-retro_v2/profile/chrome/
++ * nf-retro.uc.js), plus the View-menu toggle and layout swap below. */
++"use strict";
++var _nfRetroSetup = function (win) {
++  const doc = win.document;
++  const root = doc.documentElement;
++  if (root.getAttribute("windowtype") !== "navigator:browser" || root.hasAttribute("nf-retro-js")) {
++    return;
++  }
++  const Ci = Components.interfaces;
++  // Firefox 160: the module lives at moz-src:///browser/components/customizableui/
++  // (the 14x resource:///modules/ URL is gone); the window's lazy global covers it.
++  const CustomizableUI = win.CustomizableUI;
++  const BEACON = "https://github.com/spacemonkeyboom/Beacon-OS";
++  const PREF = "netfarer.retro.enabled";
++
++  // ---------- toolbar widgets (created once per session, shared by all windows) ----------
++  function widget(id, label, tooltiptext, run) {
++    if (CustomizableUI.getWidget(id)?.provider === CustomizableUI.PROVIDER_API) {
++      return;
++    }
++    try {
++      CustomizableUI.createWidget({
++        id, label, tooltiptext, type: "button", removable: true,
++        defaultArea: CustomizableUI.AREA_NAVBAR,
++        onCommand(ev) { try { run(ev.target.ownerGlobal, ev); } catch (e) { console.error(e); } },
++      });
++    } catch (e) { console.error("nf-retro widget " + id, e); }
++  }
++  widget("nf-search-button", "Search", "Search the web", w => {
++    if (w.SearchUIUtils?.webSearch) { w.SearchUIUtils.webSearch(w); }   // Firefox 160
++    else if (w.BrowserSearch?.webSearch) { w.BrowserSearch.webSearch(); } // older
++    else { w.gURLBar.select(); }
++  });
++  widget("nf-security-button", "Security", "Security information for this page", w => {
++    if (w.BrowserCommands?.pageInfo) { w.BrowserCommands.pageInfo(null, "securityTab"); }
++    else if (w.BrowserPageInfo) { w.BrowserPageInfo(null, "securityTab"); }
++  });
++  widget("nf-throbber-button", "Netfarer", "Beacon home page", w => {
++    w.openTrustedLinkIn(BEACON, "current");
++  });
++
++  // ---------- status bar ----------
++  const sb = doc.createXULElement("hbox");
++  sb.id = "nf-statusbar";
++  sb.setAttribute("security", "none");
++  const lock = doc.createXULElement("box");
++  lock.id = "nf-status-lock";
++  const meter = doc.createXULElement("box");
++  meter.id = "nf-status-meter";
++  const bar = doc.createXULElement("box");
++  bar.id = "nf-status-bar";
++  meter.append(bar);
++  const text = doc.createXULElement("label");
++  text.id = "nf-status-text";
++  text.setAttribute("crop", "end");
++  sb.append(lock, meter, text);
++  doc.getElementById("browser").after(sb);
++
++  let busy = false, pct = -1, shown = null;
++  function setPct(p) {
++    p = Math.max(0, Math.min(100, p | 0));
++    if (p !== pct) { pct = p; bar.style.width = p + "%"; }
++  }
++  const panel = doc.getElementById("statuspanel");
++  const plabel = doc.getElementById("statuspanel-label");
++  function updateText() {
++    let t = "";
++    if (panel && !panel.hasAttribute("inactive") && plabel) { t = plabel.value || ""; }
++    if (!t && !busy) { t = "Document: Done"; }
++    if (t !== shown) { shown = t; text.setAttribute("value", t); }
++  }
++  if (panel && plabel) {
++    new win.MutationObserver(updateText).observe(panel, { attributes: true, attributeFilter: ["inactive"] });
++    new win.MutationObserver(updateText).observe(plabel, { attributes: true, attributeFilter: ["value"] });
++  }
++  function setSecurity(state, uri) {
++    let s = "insecure";
++    const scheme = uri?.scheme || "";
++    if (!/^https?$/.test(scheme)) { s = "none"; }
++    else if (state & Ci.nsIWebProgressListener.STATE_IS_BROKEN) { s = "broken"; }
++    else if (state & Ci.nsIWebProgressListener.STATE_IS_SECURE) { s = "secure"; }
++    if (sb.getAttribute("security") !== s) { sb.setAttribute("security", s); }
++  }
++  function syncToTab() {
++    const b = win.gBrowser.selectedBrowser;
++    busy = win.gBrowser.selectedTab.hasAttribute("busy");
++    setPct(0);
++    let state = 0;
++    try { state = b.securityUI?.state || 0; } catch (e) {}
++    setSecurity(state, b.currentURI);
++    updateText();
++  }
++  const WPL = Ci.nsIWebProgressListener;
++  const listener = {
++    QueryInterface: ChromeUtils.generateQI(["nsIWebProgressListener", "nsISupportsWeakReference"]),
++    onStateChange(wp, req, flags) {
++      if (!wp.isTopLevel || !(flags & WPL.STATE_IS_NETWORK)) { return; }
++      if (flags & WPL.STATE_START) { busy = true; setPct(0); updateText(); }
++      else if (flags & WPL.STATE_STOP) { busy = false; setPct(0); updateText(); }
++    },
++    onProgressChange(wp, req, cs, ms, curTotal, maxTotal) {
++      if (busy && maxTotal > 0) { setPct((100 * curTotal) / maxTotal); }
++    },
++    onLocationChange(wp, req, location) {
++      if (wp && wp.isTopLevel) { setSecurity(0, location); }
++    },
++    onSecurityChange(wp, req, state) {
++      setSecurity(state, win.gBrowser.selectedBrowser.currentURI);
++    },
++    onStatusChange() {},
++    onContentBlockingEvent() {},
++  };
++  win.gBrowser.addProgressListener(listener);
++  win.gBrowser.tabContainer.addEventListener("TabSelect", syncToTab);
++  syncToTab();
++
++  // ---------- live Retro/Modern switch ----------
++  function applyPref() {
++    const on = Services.prefs.getBoolPref(PREF, false);
++    if (on) { root.setAttribute("nf-retro-js", ""); } else { root.removeAttribute("nf-retro-js"); }
++    sb.hidden = !on;
++    for (const id of ["nf-search-button", "nf-security-button", "nf-throbber-button"]) {
++      const el = doc.getElementById(id);
++      if (el) { el.hidden = !on; }
++    }
++  }
++  const prefObs = { observe: applyPref };
++  Services.prefs.addObserver(PREF, prefObs);
++  applyPref();
++  win.addEventListener("unload", () => {
++    Services.prefs.removeObserver(PREF, prefObs);
++    try { win.gBrowser.removeProgressListener(listener); } catch (e) {}
++  }, { once: true });
++
++};
++
++
++// ---------- stage 2: built-in toggle (View > Retro Interface) ----------
++// One pref drives everything: netfarer.retro.enabled.
++//  - retro.css is linked from browser.xhtml and wrapped in -moz-pref(), so the
++//    look switches live;
++//  - this script swaps the toolbar layout (saving the user's modern layout first),
++//    shows the menu bar and the bookmarks toolbar, and keeps the View menu item
++//    in sync.
++var NetfarerRetro = {
++  PREF: "netfarer.retro.enabled",
++  SAVED: "netfarer.retro.savedModernState",   // JSON of the modern layout
++  RETRO_NAVBAR: ["back-button", "forward-button", "stop-reload-button", "home-button",
++    "nf-search-button", "print-button", "nf-security-button", "bookmarks-menu-button",
++    "urlbar-container", "nf-throbber-button"],
++
++  init(win) {
++    _nfRetroSetup(win);
++    const item = win.document.getElementById("menu_netfarerRetro");
++    win.document.getElementById("menu_viewPopup")?.addEventListener("popupshowing", () => {
++      item?.setAttribute("checked", Services.prefs.getBoolPref(this.PREF, false));
++    });
++    item?.addEventListener("command", () => this.toggle(win));
++  },
++
++  toggle(win) {
++    const on = !Services.prefs.getBoolPref(this.PREF, false);
++    const CustomizableUI = win.CustomizableUI;   // 160: moz-src module, lazy window global
++    if (on) {
++      const state = {
++        navbar: CustomizableUI.getWidgetIdsInArea(CustomizableUI.AREA_NAVBAR),
++        bookmarks: Services.prefs.getCharPref("browser.toolbars.bookmarks.visibility", "newtab"),
++        menubar: win.document.getElementById("toolbar-menubar").getAttribute("autohide"),
++      };
++      Services.prefs.setCharPref(this.SAVED, JSON.stringify(state));
++      this.applyNavbar(CustomizableUI, this.RETRO_NAVBAR);
++      Services.prefs.setCharPref("browser.toolbars.bookmarks.visibility", "always");
++      CustomizableUI.setToolbarVisibility("toolbar-menubar", true);
++    } else {
++      let state = null;
++      try { state = JSON.parse(Services.prefs.getCharPref(this.SAVED, "")); } catch (e) {}
++      if (state) {
++        this.applyNavbar(CustomizableUI, state.navbar);
++        Services.prefs.setCharPref("browser.toolbars.bookmarks.visibility", state.bookmarks);
++        CustomizableUI.setToolbarVisibility("toolbar-menubar", state.menubar === "false");
++      } else {
++        CustomizableUI.reset();
++      }
++    }
++    Services.prefs.setBoolPref(this.PREF, on);   // CSS + per-window JS follow the pref
++  },
++
++  applyNavbar(CUI, ids) {
++    // move wanted widgets into place, in order; unknown/removed ones go to the palette
++    ids.forEach((id, i) => CUI.addWidgetToArea(id, CUI.AREA_NAVBAR, i));
++    for (const id of CUI.getWidgetIdsInArea(CUI.AREA_NAVBAR)) {
++      if (!ids.includes(id) && CUI.isWidgetRemovable(id)) { CUI.removeWidgetFromArea(id); }
++    }
++  },
++};
++
++Services.obs.addObserver(function nfRetroStartup(subject) {
++  if (subject !== window) { return; }
++  Services.obs.removeObserver(nfRetroStartup, "browser-delayed-startup-finished");
++  NetfarerRetro.init(window);
++}, "browser-delayed-startup-finished");
+diff -ruN a/browser/base/jar.mn b/browser/base/jar.mn
+--- a/browser/base/jar.mn	2026-12-04 11:54:28.743411727 -0500
++++ b/browser/base/jar.mn	2026-12-04 11:54:29.199419215 -0500
+@@ -48,6 +48,7 @@
+         content/browser/browser-gestureSupport.js           (content/browser-gestureSupport.js)
+         content/browser/browser-init.js                     (content/browser-init.js)
+         content/browser/browser-main.js                     (content/browser-main.js)
++        content/browser/netfarer-retro.js                   (content/netfarer-retro.js)
+         content/browser/browser-menubar.js                  (content/browser-menubar.js)
+         content/browser/browser-pageActions.js              (content/browser-pageActions.js)
+         content/browser/browser-pagestyle.js                (content/browser-pagestyle.js)
+diff -ruN a/browser/branding/netfarer/pref/firefox-branding.js b/browser/branding/netfarer/pref/firefox-branding.js
+--- a/browser/branding/netfarer/pref/firefox-branding.js	2026-12-04 11:54:28.959415274 -0500
++++ b/browser/branding/netfarer/pref/firefox-branding.js	2026-12-04 11:54:29.199419215 -0500
+@@ -102,3 +102,6 @@
+ pref("browser.ml.enable", false);
+ pref("browser.ml.chat.enabled", false);
+ pref("browser.shopping.experience2023.enabled", false);
++
++// Netfarer Retro interface (View > Retro Interface). Off = stock Firefox UI.
++pref("netfarer.retro.enabled", false);
+diff -ruN a/browser/themes/shared/jar.inc.mn b/browser/themes/shared/jar.inc.mn
+--- a/browser/themes/shared/jar.inc.mn	2026-12-04 11:54:29.043416653 -0500
++++ b/browser/themes/shared/jar.inc.mn	2026-12-04 11:55:36.504537924 -0500
+@@ -20,6 +20,29 @@
+   skin/classic/browser/blockedSite.css                         (../shared/blockedSite.css)
+   skin/classic/browser/browser-colors.css                      (../shared/browser-colors.css)
+   skin/classic/browser/browser-shared.css                      (../shared/browser-shared.css)
++  skin/classic/browser/netfarer-retro/retro.css                (../shared/netfarer-retro/retro.css)
++  skin/classic/browser/netfarer-retro/images/back_32.png                  (../shared/netfarer-retro/images/back_32.png)
++  skin/classic/browser/netfarer-retro/images/back_32_off.png              (../shared/netfarer-retro/images/back_32_off.png)
++  skin/classic/browser/netfarer-retro/images/folder_16.png                (../shared/netfarer-retro/images/folder_16.png)
++  skin/classic/browser/netfarer-retro/images/folder_24.png                (../shared/netfarer-retro/images/folder_24.png)
++  skin/classic/browser/netfarer-retro/images/forward_32.png               (../shared/netfarer-retro/images/forward_32.png)
++  skin/classic/browser/netfarer-retro/images/forward_32_off.png           (../shared/netfarer-retro/images/forward_32_off.png)
++  skin/classic/browser/netfarer-retro/images/home_32.png                  (../shared/netfarer-retro/images/home_32.png)
++  skin/classic/browser/netfarer-retro/images/lock_broken_24.png           (../shared/netfarer-retro/images/lock_broken_24.png)
++  skin/classic/browser/netfarer-retro/images/lock_broken_32.png           (../shared/netfarer-retro/images/lock_broken_32.png)
++  skin/classic/browser/netfarer-retro/images/lock_closed_24.png           (../shared/netfarer-retro/images/lock_closed_24.png)
++  skin/classic/browser/netfarer-retro/images/lock_closed_32.png           (../shared/netfarer-retro/images/lock_closed_32.png)
++  skin/classic/browser/netfarer-retro/images/lock_open_24.png             (../shared/netfarer-retro/images/lock_open_24.png)
++  skin/classic/browser/netfarer-retro/images/lock_open_32.png             (../shared/netfarer-retro/images/lock_open_32.png)
++  skin/classic/browser/netfarer-retro/images/print_32.png                 (../shared/netfarer-retro/images/print_32.png)
++  skin/classic/browser/netfarer-retro/images/print_32_off.png             (../shared/netfarer-retro/images/print_32_off.png)
++  skin/classic/browser/netfarer-retro/images/reload_32.png                (../shared/netfarer-retro/images/reload_32.png)
++  skin/classic/browser/netfarer-retro/images/reload_32_off.png            (../shared/netfarer-retro/images/reload_32_off.png)
++  skin/classic/browser/netfarer-retro/images/search_32.png                (../shared/netfarer-retro/images/search_32.png)
++  skin/classic/browser/netfarer-retro/images/security_32.png              (../shared/netfarer-retro/images/security_32.png)
++  skin/classic/browser/netfarer-retro/images/stop_32.png                  (../shared/netfarer-retro/images/stop_32.png)
++  skin/classic/browser/netfarer-retro/images/stop_32_off.png              (../shared/netfarer-retro/images/stop_32_off.png)
++  skin/classic/browser/netfarer-retro/images/throbber_96_sheet.png        (../shared/netfarer-retro/images/throbber_96_sheet.png)
+   skin/classic/browser/formautofill-notification.css           (../shared/formautofill-notification.css)
+   skin/classic/browser/identity-credential-notification.css    (../shared/identity-credential-notification.css)
+   skin/classic/browser/menupanel.css                           (../shared/menupanel.css)
+diff -ruN a/browser/themes/shared/netfarer-retro/retro.css b/browser/themes/shared/netfarer-retro/retro.css
+--- a/browser/themes/shared/netfarer-retro/retro.css	1969-12-31 19:00:00.000000000 -0500
++++ b/browser/themes/shared/netfarer-retro/retro.css	2026-12-04 12:14:15.785197345 -0500
+@@ -0,0 +1,778 @@
++/* Webscape Netfarer: RETRO interface v2, built-in copy (stage 2 DRAFT).
++ * Source of truth: local-build/nf-retro_v2/profile/chrome/userChrome.css.
++ * Target: art/brand_v1/mockups/retro_window.png and STYLE-GUIDE.md.
++ * v2: mockup proportions at 1x (32 px icons above 15 px labels, ~80x70 bevelled
++ * buttons, 34 px Location field, 96 px throbber, 42 px status bar), new Grok
++ * icon set, and Firefox 160 markup/variable names next to the 140 ones.
++ *
++ * Works with CSS alone; chrome/nf-retro.uc.js (optional, loaded by the autoconfig
++ * stub in app/) adds the Search and Security buttons, a clickable throbber and
++ * a real status bar.
++ *
++ * Performance rules (Orange Pi RV, software WebRender): no blur, no shadows,
++ * no filters, no opacity/translucency, no transitions, no idle animation. The
++ * only animation is the throbber, and only while the selected tab loads
++ * (10 fps background-position steps on a 96x96 box).
++ *
++ * Everything is inside -moz-pref("netfarer.retro.enabled"): set it to false in
++ * about:config and the window is stock (modern) Firefox again, live.
++ */
++
++@media -moz-pref("netfarer.retro.enabled") {
++
++:root {
++  --nf-face: #D8D8D8;
++  --nf-light: #FFFFFF;
++  --nf-shade: #989898;
++  --nf-dark: #6C6C6C;
++  --nf-navy: #003262;
++  --nf-tab-active: #072D7E;
++  --nf-royal: #103FA2;
++  --nf-text: #000000;
++  /* Haiku's UI font is Noto Sans; Liberation Sans is the mockup's text font */
++  --nf-font-family: "Noto Sans", "Liberation Sans", "DejaVu Sans", sans-serif;
++  /* Mockup (1280x720 drawing) x 0.83 = 1x here, so a 32 px icon sits in the
++     button like the mockup's 40 px one does. */
++  --nf-size: 16px;          /* labels, menus, tabs, links, status (mockup ~20) */
++  --nf-size-url: 17px;      /* Location field text (mockup ~20) */
++  --nf-btn-w: 86px;         /* big button min width  (mockup 105) */
++  --nf-btn-h: 76px;         /* big button min height (mockup 92) */
++  --nf-row2-h: 40px;        /* Bookmarks / Location row (mockup 48) */
++
++  /* ---- stock variables, Firefox 14x names ---- */
++  --toolbar-bgcolor: var(--nf-face) !important;
++  --toolbar-field-background-color: #FFFFFF !important;
++  --toolbar-field-focus-background-color: #FFFFFF !important;
++  --toolbar-field-color: #000 !important;
++  --toolbar-field-focus-color: #000 !important;
++  --toolbar-field-border-color: transparent !important;
++  --toolbar-field-focus-border-color: transparent !important;
++  --toolbar-color: #000 !important;
++  --toolbox-bgcolor: var(--nf-face) !important;
++  --toolbox-bgcolor-inactive: var(--nf-face) !important;
++  --toolbox-textcolor: #000 !important;
++  --toolbox-textcolor-inactive: #000 !important;
++  --toolbox-non-lwt-bgcolor: var(--nf-face) !important;
++  --toolbox-non-lwt-bgcolor-inactive: var(--nf-face) !important;
++  --tab-selected-bgcolor: var(--nf-tab-active) !important;
++  --tab-selected-textcolor: #FFF !important;
++  --tab-block-margin: 0px !important;
++  --toolbarbutton-hover-background: transparent !important;
++  --toolbarbutton-active-background: transparent !important;
++  --urlbar-box-bgcolor: #FFF !important;
++  --urlbar-box-hover-bgcolor: #FFF !important;
++  --urlbar-box-focus-bgcolor: #FFF !important;
++  --arrowpanel-border-radius: 0px !important;
++  --panel-shadow-margin: 0px !important;
++
++  /* ---- the same, Firefox 160 token names ---- */
++  --toolbar-background-color: var(--nf-face) !important;
++  --toolbar-text-color: #000 !important;
++  --toolbox-background-color: var(--nf-face) !important;
++  --toolbox-background-color-inactive: var(--nf-face) !important;
++  --toolbox-text-color: #000 !important;
++  --toolbox-text-color-inactive: #000 !important;
++  --toolbox-background-image: none !important;
++  --toolbar-field-background-color-focus: #FFFFFF !important;
++  --toolbar-field-text-color: #000 !important;
++  --toolbar-field-text-color-focus: #000 !important;
++  --toolbar-field-border-color-focus: var(--nf-dark) !important;
++  --toolbarbutton-background-color-hover: transparent !important;
++  --toolbarbutton-background-color-active: transparent !important;
++  --toolbarbutton-outline-color-hover: transparent !important;
++  --toolbarbutton-outline-color-active: transparent !important;
++  --tab-background-color-selected: var(--nf-tab-active) !important;
++  --tab-box-shadow-selected: none !important;
++  --tab-margin-block: 0px !important;
++  --urlbar-box-background-color: #FFF !important;
++  --urlbar-box-background-color-hover: #FFF !important;
++  --urlbar-box-background-color-focus: #FFF !important;
++  --urlbar-background-color: #FFF !important;
++  --urlbar-background-color-focus: #FFF !important;
++  --urlbar-border-radius: 0px !important;
++  --urlbarview-border-radius: 0px !important;
++  --urlbar-container-padding-block: 0px !important;
++  --urlbarview-background-color-selected: var(--nf-navy) !important;
++  --urlbarview-text-color-selected: #FFF !important;
++  --urlbarview-background-color-hover: var(--nf-navy) !important;
++  --urlbarview-text-color-hover: #FFF !important;
++  --panel-background-color: var(--nf-face) !important;
++  --panel-text-color: #000 !important;
++  --panel-box-shadow: none !important;
++  --panel-box-shadow-margin: 0px !important;
++  --urlbar-height: 38px !important;
++
++  /* both */
++  --chrome-content-separator-color: var(--nf-dark) !important;
++  --tab-border-radius: 0px !important;
++  --tab-min-height: 31px !important;
++  --tab-shadow-max-size: 0px !important;
++  --toolbarbutton-border-radius: 0px !important;
++  --focus-outline-color: var(--nf-navy) !important;
++  --toolbarbutton-icon-fill: #000 !important;
++  background-color: var(--nf-face) !important;
++  color: #000 !important;
++}
++
++/* No animation or transition anywhere in the chrome (the throbber re-enables its own). */
++#navigator-toolbox *, #navigator-toolbox, #nf-statusbar, #nf-statusbar *,
++#statuspanel, #statuspanel * {
++  transition: none !important;
++}
++
++/* ---------- toolbox order: menubar, nav-bar, bookmarks, tabs ---------- */
++#navigator-toolbox {
++  background: var(--nf-face) !important;
++  border-bottom: 0 !important;
++  color: #000 !important;
++}
++#toolbar-menubar  { order: 1 !important; }
++#nav-bar          { order: 2 !important; }
++#PersonalToolbar  { order: 3 !important; }
++#TabsToolbar      { order: 4 !important; }
++
++#navigator-toolbox > toolbar {
++  background: var(--nf-face) !important;
++  border-top: 1px solid var(--nf-light) !important;
++  border-bottom: 1px solid var(--nf-shade) !important;
++  box-shadow: none !important;
++  color: #000 !important;
++  font-family: var(--nf-font-family) !important;
++  font-size: var(--nf-size) !important;
++}
++/* Haiku draws the window tab; never draw our own titlebar buttons.
++   160: the nav-bar also holds a taskbar-tab favicon (Windows only, but hide it). */
++.titlebar-buttonbox-container, .titlebar-spacer, #taskbar-tabs-favicon { display: none !important; }
++
++/* ---------- menu bar ---------- */
++#toolbar-menubar {
++  min-height: 30px !important;
++  padding: 0 4px !important;
++}
++#main-menubar > menu {
++  padding: 3px 10px !important;
++  border: 1px solid transparent !important;
++  border-radius: 0 !important;
++  color: #000 !important;
++  background: none !important;
++  appearance: none !important;
++  font-family: var(--nf-font-family) !important;
++  font-size: var(--nf-size) !important;
++}
++#main-menubar > menu[_moz-menuactive], #main-menubar > menu[open] {
++  background: var(--nf-navy) !important;
++  color: #FFF !important;
++}
++menupopup, panel {
++  --panel-border-radius: 0px !important;
++  --panel-background: var(--nf-face) !important;
++  --panel-background-color: var(--nf-face) !important;
++  --panel-color: #000 !important;
++  --panel-text-color: #000 !important;
++  --panel-border-color: var(--nf-dark) !important;
++  --panel-shadow-margin: 0px !important;
++  --panel-box-shadow-margin: 0px !important;
++  --panel-shadow: none !important;
++  --panel-box-shadow: none !important;
++}
++
++/* ---------- nav-bar: the 1997 toolbar as a 2-row grid ----------
++ * columns 1-8: the big buttons    column 9: free space    column 10: throbber well
++ * row 1: buttons                  row 2: Bookmarks + Location (spans 1-9)
++ */
++#nav-bar {
++  padding: 4px 5px 4px 5px !important;
++  min-height: 0 !important;
++}
++#nav-bar-customization-target {
++  display: grid !important;
++  grid-template-columns: repeat(8, max-content) 1fr max-content;
++  grid-template-rows: auto auto;
++  column-gap: 10px;         /* mockup ~12 px between buttons */
++  row-gap: 8px;
++  align-items: stretch;
++  flex: 1 !important;
++}
++#nav-bar toolbarspring, #nav-bar #vertical-spacer, #nav-bar toolbarspacer,
++#nav-bar toolbarseparator { display: none !important; }
++
++#stop-reload-button { display: contents !important; }
++
++#back-button        { grid-area: 1 / 1; }
++#forward-button     { grid-area: 1 / 2; }
++#reload-button      { grid-area: 1 / 3; }
++#home-button        { grid-area: 1 / 4; }
++#nf-search-button   { grid-area: 1 / 5; }
++#print-button       { grid-area: 1 / 6; }
++#nf-security-button { grid-area: 1 / 7; }
++#stop-button        { grid-area: 1 / 8; }
++#bookmarks-menu-button { grid-area: 2 / 1 / 3 / 3; }
++#urlbar-container   { grid-area: 2 / 3 / 3 / 10; }
++/* Firefox's overflow check (same code in 140 and 160) sums the widths of all
++   toolbar items as if they were in one row, and would push Print/Security/...
++   into the hidden overflow menu. It skips non-static/relative items, so the
++   row-2 items are made "sticky", which lays out exactly like static here. */
++#bookmarks-menu-button, #urlbar-container { position: sticky !important; }
++#unified-extensions-button { grid-area: 1 / 9; justify-self: end; }
++
++/* The stock CSS shows only one of Reload/Stop; the 1997 bar shows both
++   (Stop greys out when nothing loads, as in Navigator 3/4). */
++#reload-button, #stop-button,
++#reload-button[displaystop],
++#reload-button:not([displaystop]) + #stop-button {
++  display: flex !important;
++}
++
++/* hamburger and overflow chevron: the menu bar covers everything they do */
++#PanelUI-button, #nav-bar-overflow-button { display: none !important; }
++
++/* --- the big labelled buttons --- */
++#nav-bar .toolbarbutton-1:is(#back-button, #forward-button, #reload-button, #home-button,
++    #nf-search-button, #print-button, #nf-security-button, #stop-button) {
++  flex-direction: column !important;
++  align-items: center !important;
++  justify-content: center !important;
++  min-width: var(--nf-btn-w) !important;
++  min-height: var(--nf-btn-h) !important;
++  margin: 0 !important;
++  padding: 5px 8px 4px 8px !important;
++  appearance: none !important;
++  border-radius: 0 !important;
++  border: 1px solid !important;
++  border-color: var(--nf-light) var(--nf-dark) var(--nf-dark) var(--nf-light) !important;
++  outline: none !important;
++  /* inner #989898 bevel line (bottom/right), painted as two solid strips */
++  background:
++    linear-gradient(var(--nf-shade), var(--nf-shade)) right / 1px 100% no-repeat,
++    linear-gradient(var(--nf-shade), var(--nf-shade)) bottom / 100% 1px no-repeat,
++    var(--nf-face) !important;
++  color: #000 !important;
++  -moz-context-properties: none !important;
++}
++#nav-bar .toolbarbutton-1:is(#back-button, #forward-button, #reload-button, #home-button,
++    #nf-search-button, #print-button, #nf-security-button, #stop-button):not([disabled]):hover:active,
++#nav-bar .toolbarbutton-1:is(#back-button, #forward-button):not([disabled])[open] {
++  border-color: var(--nf-dark) var(--nf-light) var(--nf-light) var(--nf-dark) !important;
++  background:
++    linear-gradient(var(--nf-shade), var(--nf-shade)) left / 1px 100% no-repeat,
++    linear-gradient(var(--nf-shade), var(--nf-shade)) top / 100% 1px no-repeat,
++    var(--nf-face) !important;
++  padding: 6px 7px 3px 9px !important;   /* content moves 1 px down-right */
++}
++
++#nav-bar .toolbarbutton-1 > .toolbarbutton-icon {
++  width: 32px !important;
++  height: 32px !important;
++  min-width: 32px !important;
++  padding: 0 !important;
++  margin: 0 !important;
++  background: none !important;
++  border: 0 !important;
++  border-radius: 0 !important;
++  box-shadow: none !important;
++  outline: none !important;
++  opacity: 1 !important;
++  fill: none !important;
++  box-sizing: content-box !important;
++}
++#nav-bar .toolbarbutton-1 > .toolbarbutton-text {
++  display: flex !important;
++  padding: 4px 0 0 0 !important;
++  margin: 0 !important;
++  min-height: 0 !important;
++  font-family: var(--nf-font-family) !important;
++  font-size: var(--nf-size) !important;
++  font-weight: normal !important;
++  line-height: 1.15 !important;
++  color: #000 !important;
++  background: none !important;
++  text-align: center !important;
++  opacity: 1 !important;
++}
++#nav-bar .toolbarbutton-1[disabled] > .toolbarbutton-text { color: var(--nf-dark) !important; }
++#nav-bar .toolbarbutton-1[disabled] > .toolbarbutton-icon,
++#nav-bar .toolbarbutton-1[disabled] { opacity: 1 !important; }
++#nav-bar .toolbarbutton-badge-stack { padding: 0 !important; }
++
++#back-button        { list-style-image: url("images/back_32.png") !important; }
++#back-button[disabled]     { list-style-image: url("images/back_32_off.png") !important; }
++#forward-button     { list-style-image: url("images/forward_32.png") !important; }
++#forward-button[disabled]  { list-style-image: url("images/forward_32_off.png") !important; }
++#reload-button      { list-style-image: url("images/reload_32.png") !important; }
++#reload-button[disabled]   { list-style-image: url("images/reload_32_off.png") !important; }
++#home-button        { list-style-image: url("images/home_32.png") !important; }
++#nf-search-button   { list-style-image: url("images/search_32.png") !important; }
++#print-button       { list-style-image: url("images/print_32.png") !important; }
++#print-button[disabled]    { list-style-image: url("images/print_32_off.png") !important; }
++#nf-security-button { list-style-image: url("images/security_32.png") !important; }
++#stop-button        { list-style-image: url("images/stop_32.png") !important; }
++#stop-button[disabled]     { list-style-image: url("images/stop_32_off.png") !important; }
++/* Stock CSS swaps the reload icon for an animated svg on some states; keep ours. */
++#reload-button > .toolbarbutton-icon, #stop-button > .toolbarbutton-icon {
++  list-style-image: inherit !important;
++}
++#reload-button > .toolbarbutton-animatable-box,
++#stop-button > .toolbarbutton-animatable-box { display: none !important; }
++
++/* --- Bookmarks button (folder + label, row 2) --- */
++#bookmarks-menu-button {
++  list-style-image: url("images/folder_24.png") !important;
++  flex-direction: row !important;
++  align-items: center !important;
++  justify-content: flex-start !important;
++  gap: 9px;
++  min-height: var(--nf-row2-h) !important;
++  padding: 2px 12px !important;
++  margin: 0 !important;
++  border: 1px solid !important;
++  border-color: var(--nf-light) var(--nf-dark) var(--nf-dark) var(--nf-light) !important;
++  background:
++    linear-gradient(var(--nf-shade), var(--nf-shade)) right / 1px 100% no-repeat,
++    linear-gradient(var(--nf-shade), var(--nf-shade)) bottom / 100% 1px no-repeat,
++    var(--nf-face) !important;
++  border-radius: 0 !important;
++  outline: none !important;
++  color: #000 !important;
++}
++#bookmarks-menu-button[open], #bookmarks-menu-button:hover:active {
++  border-color: var(--nf-dark) var(--nf-light) var(--nf-light) var(--nf-dark) !important;
++  background: var(--nf-face) !important;
++}
++#bookmarks-menu-button > .toolbarbutton-icon,
++#bookmarks-menu-button > .toolbarbutton-badge-stack > .toolbarbutton-icon {
++  width: 24px !important; height: 24px !important;
++  padding: 0 !important; background: none !important; fill: none !important;
++}
++#bookmarks-menu-button > .toolbarbutton-badge-stack { padding: 0 !important; background: none !important; }
++/* stock label is "Bookmarks menu"; show the 1997 word instead */
++#nav-bar #bookmarks-menu-button.toolbarbutton-1 > .toolbarbutton-text { display: none !important; }
++#bookmarks-menu-button::after {
++  content: "Bookmarks";
++  font-family: var(--nf-font-family);
++  font-size: var(--nf-size);
++  color: #000;
++}
++#bookmarks-menu-button > .toolbarbutton-menu-dropmarker { display: none !important; }
++
++/* --- Location: label + sunken field --- */
++#urlbar-container {
++  width: auto !important;
++  max-width: none !important;
++  min-width: 0 !important;
++  margin: 0 !important;
++  padding: 0 !important;
++  min-height: var(--nf-row2-h) !important;
++  align-items: center !important;
++  --urlbar-container-height: var(--nf-row2-h) !important;
++  --urlbar-min-height: 38px !important;
++  --urlbar-height: 38px !important;
++  --urlbar-toolbar-height: var(--nf-row2-h) !important;
++  --urlbar-margin-inline: 0px !important;
++  --urlbar-container-padding-block: 0px !important;
++}
++/* "Location:" sits in the container's left padding, so the field never
++   covers it (Firefox 14x absolutely positions #urlbar inside the container;
++   160 lays it out in flow). */
++#urlbar-container { padding-inline-start: 100px !important; }
++#urlbar-container::before {
++  content: "Location:";
++  position: absolute;
++  inset-inline-start: 0;
++  top: 0;
++  bottom: 0;
++  width: 100px;
++  display: flex;
++  align-items: center;
++  justify-content: center;
++  font-family: var(--nf-font-family);
++  font-size: var(--nf-size);
++  color: #000;
++  white-space: nowrap;
++}
++#urlbar, #urlbar[breakout], #urlbar[breakout][breakout-extend] {
++  --urlbar-margin-inline: 0px !important;
++  /* Firefox 160 (classic and Nova): the field must not grow, glow or round
++     when the results popover opens */
++  --urlbar-input-growth-open-inline: 0px !important;
++  --urlbar-input-growth-open-block: 0px !important;
++  --urlbar-background-overhang-open: 0px !important;
++  --urlbar-background-box-shadow-open: none !important;
++  --urlbar-background-border-radius: 0px !important;
++  --urlbar-background-border-top-radius-open: 0px !important;
++  --urlbar-background-outline-focused: none !important;
++  --urlbar-input-container-outline-open: none !important;
++  --urlbar-input-container-outline-open-focused: none !important;
++  --chrome-box-shadow: transparent !important;
++  --urlbarview-margin-inline: 0px !important;
++  --urlbarview-margin-block: 0px !important;
++}
++/* 140: #urlbar-background (id).  160: div.urlbar-background (class, no id). */
++:is(#urlbar-background, #urlbar > .urlbar-background) {
++  background: #FFF !important;
++  border: 1px solid !important;
++  border-color: var(--nf-shade) var(--nf-light) var(--nf-light) var(--nf-shade) !important;
++  outline: 1px solid !important;               /* 2-step sunken edge, no shadow */
++  outline-color: var(--nf-dark) var(--nf-face) var(--nf-face) var(--nf-dark) !important;
++  outline-offset: -2px !important;
++  border-radius: 0 !important;
++  box-shadow: none !important;
++  animation: none !important;
++}
++#urlbar:is([focused], [breakout-extend], [popover-open], :focus-within) > :is(#urlbar-background, .urlbar-background) {
++  outline-color: var(--nf-dark) !important;
++  box-shadow: none !important;
++}
++/* 160: while the popover is open the background normally reaches 24 px down
++   (joint background) and is clipped back; keep it exactly on the field. */
++#urlbar[popover-open] > .urlbar-background {
++  inset: 0 !important;
++  clip-path: none !important;
++  border-width: 1px !important;
++}
++#urlbar[popover-open] > .urlbar-input-container {
++  margin: 0 !important;
++  padding-block: 0 !important;
++  outline: none !important;
++}
++/* 140: keep the results popup in place (no "breakout" growth, no shadow) */
++#urlbar[breakout], #urlbar[breakout][breakout-extend] {
++  margin-inline-start: 0 !important;
++  /* --urlbar-width = container width incl. the 100 px label (set by Firefox 14x JS) */
++  width: calc(var(--urlbar-width) - 100px) !important;
++}
++#urlbar[breakout][breakout-extend] > .urlbar-input-container {
++  height: var(--urlbar-height) !important;
++  padding: 0 !important;
++}
++/* results list: flat grey-bordered white box, navy selection.
++   160 paints it with a popover (.urlbarView + .urlbarView-background). */
++.urlbarView { box-shadow: none !important; border-radius: 0 !important; }
++.urlbarView-background {
++  inset: 0 !important;
++  clip-path: none !important;
++  border: 1px solid var(--nf-dark) !important;
++  border-radius: 0 !important;
++  box-shadow: none !important;
++  background: #FFF !important;
++}
++.urlbarView-row[selected] > .urlbarView-row-inner, .urlbarView-row:hover > .urlbarView-row-inner {
++  background: var(--nf-navy) !important; color: #FFF !important;
++}
++#urlbar { --urlbarView-highlight-background: var(--nf-navy) !important; --urlbarView-highlight-color: #FFF !important; }
++#urlbar-input, .urlbar-input {
++  font-family: var(--nf-font-family) !important;
++  font-size: var(--nf-size-url) !important;
++  color: #000 !important;
++}
++#urlbar .urlbar-input-container { padding-inline: 6px !important; }
++/* the lock in the field: our padlocks, by security state.
++   Classic identity box (140, and 160 with the trust panel off: user.js does that). */
++#identity-box #identity-icon,
++#trust-icon { width: 24px !important; height: 24px !important; }
++#identity-box.verifiedDomain #identity-icon,
++#identity-box.verifiedIdentity #identity-icon,
++#identity-box.chromeUI #identity-icon,
++#identity-box.localResource #identity-icon {
++  list-style-image: url("images/lock_closed_24.png") !important;
++  fill: none !important;
++}
++#identity-box.notSecure #identity-icon,
++#identity-box.notSecureText #identity-icon,
++#identity-box.unknownIdentity #identity-icon {
++  list-style-image: url("images/lock_open_24.png") !important;
++  fill: none !important;
++}
++#identity-box:is(.mixedActiveContent, .mixedDisplayContent, .mixedDisplayContentLoadedActiveBlocked,
++    .certErrorPage, .httpsOnlyErrorPage, .weakCipher, .certUserOverridden, .insecureLoginForms) #identity-icon {
++  list-style-image: url("images/lock_broken_24.png") !important;
++  fill: none !important;
++}
++/* 160 trust panel (browser.urlbar.trustPanel.featureGate, default true in 160):
++   if it is on anyway, show the same three padlocks and nothing else */
++#trust-icon-container {
++  background: none !important;
++  border-radius: 0 !important;
++  -moz-context-properties: none !important;
++  animation: none !important;
++}
++#trust-icon-container.secure,
++#trust-icon-container.scanning   { list-style-image: url("images/lock_closed_24.png") !important; }
++#trust-icon-container.insecure   { list-style-image: url("images/lock_open_24.png") !important; }
++#trust-icon-container:is(.warning, .breached) { list-style-image: url("images/lock_broken_24.png") !important; }
++#trust-icon { fill: none !important; stroke: none !important; animation: none !important; }
++#trust-label, #trust-icon-tracker-count-longform-wrapper,
++#trust-icon-tracker-count-shortform-wrapper { display: none !important; }
++
++#identity-icon-box, #identity-permission-box, #tracking-protection-icon-container,
++#page-action-buttons > * { border-radius: 0 !important; background: none !important; }
++#identity-icon-label { color: #000 !important; }
++#tracking-protection-icon-container { display: none !important; }
++/* engine switcher chip ("G v") is not part of the 1997 field
++   (140: #urlbar-searchmode-switcher; 160: moz-button.searchmode-switcher) */
++#urlbar-searchmode-switcher, .searchmode-switcher { display: none !important; }
++
++/* --- throbber well (far right, spans both rows) ---
++ * The well: #nav-bar-customization-target::before (CSS only) or the real
++ * #nf-throbber-button from nf-retro.uc.js (clickable, opens the Beacon page).
++ * The globe: #nav-bar-customization-target::after, a 96x96 box centred on
++ * the well (pointer-events: none, so clicks reach the button). Keeping the
++ * globe in its own exact-size box means no neighbour cell can ever show.
++ * Sheet: images/throbber_96_sheet.png = 25 cells x 96 px (scaled from the 256
++ * brand sheet). Cell 0 = idle, cells 1-24 loop at 100 ms (2.4 s per turn). */
++#nav-bar-customization-target::before,
++#nf-throbber-button {
++  content: "";
++  grid-area: 1 / 10 / 3 / 11;
++  align-self: stretch;
++  justify-self: end;
++  width: 120px !important;
++  min-width: 120px !important;
++  min-height: 112px !important;
++  margin: 0 0 0 8px !important;
++  padding: 0 !important;
++  border: 2px solid !important;
++  border-color: var(--nf-shade) var(--nf-light) var(--nf-light) var(--nf-shade) !important;
++  border-radius: 0 !important;
++  outline: none !important;
++  background: #01164D !important;
++  box-sizing: border-box !important;
++  appearance: none !important;
++}
++:root[nf-retro-js] #nav-bar-customization-target::before { display: none !important; }
++#nav-bar #nf-throbber-button.toolbarbutton-1 > * { display: none !important; }
++#nav-bar-customization-target::after {
++  content: "";
++  grid-area: 1 / 10 / 3 / 11;
++  align-self: center;
++  justify-self: end;
++  width: 96px;
++  height: 96px;
++  margin-inline-end: 12px;        /* (120 - 96) / 2 */
++  pointer-events: none;
++  background-image: url("images/throbber_96_sheet.png");
++  background-repeat: no-repeat;
++  background-position: 0 0;       /* cell 0 = idle */
++}
++
++/* busy = the selected tab is loading (Firefox flips #reload-button[displaystop],
++   same in 140 and 160) */
++#nav-bar-customization-target:has(#reload-button[displaystop])::after {
++  animation: nf-throbber 2.4s steps(24) infinite;
++}
++@keyframes nf-throbber {
++  from { background-position: -96px 0; }
++  to   { background-position: -2400px 0; }
++}
++@media (prefers-reduced-motion: reduce) {
++  #nav-bar-customization-target::after { animation: none !important; }
++}
++
++#unified-extensions-button { align-self: center; }
++
++/* ---------- personal (bookmarks) toolbar: underlined links ---------- */
++#PersonalToolbar {
++  min-height: 34px !important;
++  padding: 2px 12px !important;
++  --bookmark-block-padding: 2px !important;
++}
++#PersonalToolbar .bookmark-item {
++  margin: 0 26px 0 0 !important;
++  padding: 2px 2px !important;
++  border-radius: 0 !important;
++  background: none !important;
++  color: var(--nf-royal) !important;
++}
++#PersonalToolbar .bookmark-item > .toolbarbutton-icon { display: none !important; }
++#PersonalToolbar .bookmark-item[container] > .toolbarbutton-icon {
++  display: flex !important;
++  list-style-image: url("images/folder_16.png") !important;
++  width: 16px !important; height: 16px !important;
++}
++#PersonalToolbar .bookmark-item > .toolbarbutton-text {
++  display: flex !important;
++  font-family: var(--nf-font-family) !important;
++  font-size: var(--nf-size) !important;
++  text-decoration: underline !important;
++  color: var(--nf-royal) !important;
++  margin: 0 !important;
++}
++#PersonalToolbar .bookmark-item:hover > .toolbarbutton-text { color: var(--nf-navy) !important; }
++#PersonalToolbar .bookmark-item:hover:active > .toolbarbutton-text { color: #A00 !important; }
++#PersonalToolbar #PlacesChevron, #personal-toolbar-empty-description { color: #000 !important; }
++
++/* ---------- classic tabs ---------- */
++#TabsToolbar {
++  min-height: 0 !important;
++  padding: 4px 8px 0 8px !important;
++  border-bottom: 0 !important;
++  --tab-block-margin: 0px !important;
++  --tab-margin-block: 0px !important;
++  --tabstrip-min-height: 33px !important;
++}
++#tabbrowser-tabs { min-height: 0 !important; border: 0 !important; padding: 0 !important; margin: 0 !important; }
++#tabbrowser-tabs[haspinnedtabs]:not([positionpinnedtabs]) > #tabbrowser-arrowscrollbox > .tabbrowser-tab[first-visible-unpinned-tab] { margin-inline-start: 0 !important; }
++.tabbrowser-tab {
++  padding: 0 3px 0 0 !important;
++  min-height: 0 !important;
++  max-width: 220px !important;
++  --tab-label-mask-size: 0px !important;
++}
++.tabbrowser-tab:not([pinned]) { min-width: 130px !important; }
++.tab-background {
++  margin: 0 !important;
++  border-radius: 0 !important;
++  box-shadow: none !important;
++  outline: none !important;
++  border: 1px solid !important;
++  border-bottom: 0 !important;
++  border-color: var(--nf-light) var(--nf-dark) transparent var(--nf-light) !important;
++  background: var(--nf-face) !important;
++}
++.tabbrowser-tab:hover > .tab-stack > .tab-background:not([selected]) {
++  background: #E2E2E2 !important;
++}
++.tab-background:is([selected], [multiselected]),
++.tabbrowser-tab:is([selected], [visuallyselected]) > .tab-stack > .tab-background {
++  background: var(--nf-tab-active) !important;
++  border-color: var(--nf-light) var(--nf-dark) transparent var(--nf-light) !important;
++}
++.tab-content {
++  padding: 3px 14px 4px 16px !important;
++  min-height: 31px !important;
++}
++.tab-label {
++  font-family: var(--nf-font-family) !important;
++  font-size: var(--nf-size) !important;
++  color: #000 !important;
++}
++.tabbrowser-tab[selected] .tab-label { color: #FFF !important; }
++.tab-label-container { height: auto !important; }
++/* no favicons, spinners or loading bursts in tabs (mockup + saves CPU); the
++   toolbar throbber shows loading. 160 adds tab-group lines and tab notes. */
++.tab-icon-stack, .tab-loading-burst, .tab-context-line, .tab-throbber,
++.tab-icon-pending, .tab-secondary-label, .tab-icon-overlay,
++.tab-sharing-icon-overlay, .tab-audio-button, .tab-group-line,
++.tab-note-icon, .tab-note-icon-overlay { display: none !important; }
++.tabbrowser-tab[pinned] .tab-icon-stack { display: flex !important; }
++.tabbrowser-tab[pinned] .tab-throbber { display: none !important; }
++/* close box: only on the selected tab, small and square */
++.tab-close-button {
++  display: none !important;
++  width: 18px !important; height: 18px !important;
++  padding: 3px !important;
++  margin-inline-start: 8px !important;
++  border-radius: 0 !important;
++  background: none !important;
++  fill: #FFF !important;
++}
++.tabbrowser-tab[selected]:not([pinned]) .tab-close-button { display: flex !important; }
++/* the "+" box at the far right (160 also has a vertical-tabs copy) */
++#tabs-newtab-button, #vertical-tabs-newtab-button { display: none !important; }
++#new-tab-button {
++  display: flex !important;
++  margin: 0 0 3px auto !important;
++  padding: 0 !important;
++  border: 1px solid !important;
++  border-color: var(--nf-light) var(--nf-dark) var(--nf-dark) var(--nf-light) !important;
++  background: var(--nf-face) !important;
++  border-radius: 0 !important;
++  outline: none !important;
++}
++#new-tab-button > .toolbarbutton-icon {
++  width: 38px !important; height: 24px !important;
++  padding: 4px 11px !important;
++  background: none !important;
++  fill: #000 !important;
++  border-radius: 0 !important;
++}
++#new-tab-button:hover:active { border-color: var(--nf-dark) var(--nf-light) var(--nf-light) var(--nf-dark) !important; }
++#alltabs-button, #firefox-view-button, .tabbrowser-tab::after, .tabbrowser-tab::before,
++#tabbrowser-arrowscrollbox::part(scrollbutton-up), #tabbrowser-arrowscrollbox::part(scrollbutton-down) {
++  border: 0 !important;
++}
++#tabbrowser-arrowscrollbox::part(overflow-start-indicator),
++#tabbrowser-arrowscrollbox::part(overflow-end-indicator) { display: none !important; }
++/* 160: pinned tabs live in their own strip; keep it flat */
++#pinned-tabs-container { background: none !important; border: 0 !important; }
++
++/* content edge: a thin dark line under the tab row, like the mockup */
++#tabbrowser-tabbox, #browser {
++  border-top: 0 !important;
++}
++#tabbrowser-tabpanels {
++  background: #FFF !important;
++  border-top: 2px solid var(--nf-tab-active) !important;
++}
++
++/* ---------- status bar ----------
++ * With nf-retro.uc.js: #nf-statusbar (lock | progress meter | text).
++ * CSS only: the floating status panel is restyled as a grey bevelled box
++ * at the bottom-left (Firefox has no real status bar without the JS). */
++#nf-statusbar {
++  display: flex;
++  align-items: center;
++  gap: 8px;
++  height: 58px;              /* mockup 80 */
++  padding: 3px 10px;
++  background: var(--nf-face);
++  border-top: 1px solid var(--nf-light);
++  color: #000;
++  font-family: var(--nf-font-family);
++  font-size: var(--nf-size);
++}
++#nf-status-lock {
++  width: 56px; height: 50px;
++  flex: none;
++  box-sizing: border-box;
++  border: 1px solid;
++  border-color: var(--nf-shade) var(--nf-light) var(--nf-light) var(--nf-shade);
++  background: center / 32px 32px no-repeat url("images/lock_open_32.png");
++}
++#nf-statusbar[security="secure"] #nf-status-lock { background-image: url("images/lock_closed_32.png"); }
++#nf-statusbar[security="broken"] #nf-status-lock { background-image: url("images/lock_broken_32.png"); }
++#nf-statusbar[security="none"] #nf-status-lock { background-image: none; }
++#nf-status-meter {
++  flex: 0 0 60%;
++  height: 26px;
++  box-sizing: border-box;
++  border: 1px solid;
++  border-color: var(--nf-shade) var(--nf-light) var(--nf-light) var(--nf-shade);
++  background: var(--nf-face);
++  margin-left: 18px;
++}
++#nf-status-bar {
++  height: 100%;
++  width: 0;
++  background: var(--nf-royal);
++}
++#nf-status-text {
++  flex: 0 1 auto;
++  margin-inline-start: auto !important;   /* right-aligned, like the mockup */
++  min-width: 0;
++  overflow: hidden;
++  white-space: nowrap;
++  text-overflow: ellipsis;
++  text-align: end;
++  padding-inline-end: 10px;
++}
++:root[nf-retro-js] #statuspanel { display: none !important; }
++
++#statuspanel-label {
++  border-radius: 0 !important;
++  background: var(--nf-face) !important;
++  color: #000 !important;
++  border: 1px solid !important;
++  border-color: var(--nf-light) var(--nf-dark) var(--nf-dark) var(--nf-light) !important;
++  box-shadow: none !important;
++  font-family: var(--nf-font-family) !important;
++  font-size: var(--nf-size) !important;
++  padding: 3px 8px !important;
++  margin: 0 !important;
++}
++
++/* ---------- misc: no rounded/translucent bits ---------- */
++#nav-bar, #PersonalToolbar, #TabsToolbar, #toolbar-menubar { box-shadow: none !important; background-image: none !important; }
++.urlbarView-row, .urlbarView-row-inner { border-radius: 0 !important; }
++#notifications-toolbar, .notificationbox-stack { border-radius: 0 !important; }
++
++} /* end @media -moz-pref("netfarer.retro.enabled") */

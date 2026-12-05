@@ -1,3 +1,4 @@
 2026-11-25 grok-netfarer-v1/sheet.png -> netfarer/art/v1 (emblem W over Earth x4, comet, sparkle, 10 toolbar icons). Grok image_gen via grok-bridge, prompt.txt alongside. Original art, no references supplied.
 2026-11-25 grok-netfarer-earth-v1/earth.png -> netfarer/art/earth_v1 (seamless equirectangular Earth map for the rotating globe). Grok image_gen via grok-bridge, prompt.txt alongside.
 2026-11-30 art/earth/earth.png is a new equirectangular Earth. tools/make_emblem_v5.py wraps it on a sphere, draws the W, and writes emblem_still.png, emblem.gif, globe.gif, and the throbber gifs. The W is set in Liberation Serif Bold, not generated as text.
+2026-12-04 art/toolbar_v2/sheet.png: retro v2 toolbar icon sheet (Back, Forward, Reload, Home, Search, Print, Stop, Bookmarks folder, three padlocks). Grok image_gen via grok-bridge, one call, prompt.txt alongside. Code only crops, keys the magenta and scales (firefox/retro/v2/tools/cut_icons_v2.py).

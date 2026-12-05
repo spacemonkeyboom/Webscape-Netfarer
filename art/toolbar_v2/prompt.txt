@@ -1,0 +1,12 @@
+Use your image_gen tool (do not write code to draw). Make exactly ONE image, aspect ratio 16:9, the smallest size you can produce. Do not run other commands or touch other files.
+
+It is an original icon sheet for a late-1990s-style web browser toolbar ("Picture and Text" toolbar, 1997 desktop look). All icons must share ONE consistent style: chunky, colourful 1997 desktop toolbar icon art in a 3/4 view, bold simple shapes that stay readable when shrunk to 32x32 pixels, a 1-2 pixel darker outline of each shape's own colour (not black lines everywhere), light from the top-left, flat colour areas with at most one highlight and one shade step, limited palette, clean sharp edges, polished enough for a modern screen. NO text, NO letters, NO numbers, NO drop shadows, NO glow, NO button frames behind the icons.
+
+Background of the whole sheet: flat pure magenta #FF00FF (solid, no gradient, no shadow, no texture), so the icons can be cut out. Do not use magenta or pink inside any icon.
+
+Layout: a grid of 4 columns x 3 rows of equal cells, one icon centred in each cell with plenty of magenta margin around it; every icon about the same visual size (about 55% of the cell height). Order, left to right, top row first:
+Row 1: 1. BACK: a bold royal-blue arrow pointing left. 2. FORWARD: the same arrow shape pointing right, white with a grey outline. 3. RELOAD: two blue curved arrows chasing each other in a circle. 4. HOME: a small house with a red roof, cream walls, a door and a window.
+Row 2: 5. SEARCH: a magnifying glass with a light-blue glass lens and a dark handle. 6. PRINT: a grey desktop printer with a white sheet of paper coming out of the top. 7. STOP: a red octagon stop sign with a white raised hand on it (no letters). 8. BOOKMARKS: a yellow manila file folder, slightly open.
+Row 3: 9. SECURE: a closed gold padlock (gold body, darker gold-brown outline, black keyhole, grey steel shackle). 10. NOT SECURE: the same gold padlock with its shackle popped open, one leg raised clearly out of the body. 11. SECURITY PROBLEM: the same gold padlock, closed, with a jagged crack through the body and a small red diagonal slash across it. 12. leave this last cell EMPTY (only magenta).
+
+Save as PNG to sheet.png in this folder (convert if JPEG). Write only that file. Reply one line.

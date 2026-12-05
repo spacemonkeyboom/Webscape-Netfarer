@@ -1,0 +1,31 @@
+--- a/gfx/webrender_bindings/RenderCompositorHaikuSWGL.cpp
++++ b/gfx/webrender_bindings/RenderCompositorHaikuSWGL.cpp
+@@ -354,8 +354,14 @@
+ 
+ /* static */
+ bool RenderCompositorHaikuSWGL::IsRequested() {
++  // Netfarer: on by default. NETFARER_COMPOSITOR=old (or 0, off, stock)
++  // selects the stock SWGL compositor with its SwComposite thread.
+   const char* env = getenv("NETFARER_COMPOSITOR");
+-  return env && !strcmp(env, "haiku");
++  if (!env || !*env) {
++    return true;
++  }
++  return strcmp(env, "old") && strcmp(env, "0") && strcmp(env, "off") &&
++         strcmp(env, "stock");
+ }
+ 
+ /* static */
+--- a/widget/haiku/HaikuWindowBuffer.cpp
++++ b/widget/haiku/HaikuWindowBuffer.cpp
+@@ -20,7 +20,9 @@
+       mFrontBitmap(nullptr) {
+   const char* oneCopy = getenv("NETFARER_PRESENT_ONECOPY");
+   const char* flush = getenv("NETFARER_PRESENT_FLUSH");
+-  mOneCopy = oneCopy && *oneCopy == '1';
++  // Netfarer: one-copy present is on by default; NETFARER_PRESENT_ONECOPY=0
++  // brings back the back->front bitmap copy.
++  mOneCopy = !(oneCopy && *oneCopy == '0');
+   mFlushOnly = flush && *flush == '1';
+ }
+ 

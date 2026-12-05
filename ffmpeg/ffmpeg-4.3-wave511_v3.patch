@@ -1,0 +1,1629 @@
+--- a/configure
++++ b/configure
+@@ -1840,6 +1840,7 @@
+     vdpau
+     videotoolbox
+     v4l2_m2m
++    wave511
+     xvmc
+ "
+ 
+@@ -3061,6 +3062,8 @@
+ h264_vaapi_encoder_select="cbs_h264 vaapi_encode"
+ h264_v4l2m2m_decoder_deps="v4l2_m2m h264_v4l2_m2m"
+ h264_v4l2m2m_decoder_select="h264_mp4toannexb_bsf"
++h264_wave511_decoder_deps="wave511"
++h264_wave511_decoder_select="h264_mp4toannexb_bsf h264_decoder"
+ h264_v4l2m2m_encoder_deps="v4l2_m2m h264_v4l2_m2m"
+ hevc_amf_encoder_deps="amf"
+ hevc_cuvid_decoder_deps="cuvid"
+@@ -6556,6 +6559,10 @@
+     check_cc vp9_v4l2_m2m linux/videodev2.h "int i = V4L2_PIX_FMT_VP9;"
+ fi
+ 
++if enabled wave511; then
++    test "$target_os" = haiku && check_cc wave511 Drivers.h "int i = B_DEVICE_OP_CODES_END;" || disable wave511
++fi
++
+ check_headers sys/videoio.h
+ test_code cc sys/videoio.h "struct v4l2_frmsizeenum vfse; vfse.discrete.width = 0;" && enable_sanitized struct_v4l2_frmivalenum_discrete
+ 
+--- a/libavcodec/allcodecs.c
++++ b/libavcodec/allcodecs.c
+@@ -137,6 +137,7 @@
+ extern AVCodec ff_h263p_encoder;
+ extern AVCodec ff_h263p_decoder;
+ extern AVCodec ff_h263_v4l2m2m_decoder;
++extern AVCodec ff_h264_wave511_decoder;
+ extern AVCodec ff_h264_decoder;
+ extern AVCodec ff_h264_crystalhd_decoder;
+ extern AVCodec ff_h264_v4l2m2m_decoder;
+--- a/libavcodec/Makefile
++++ b/libavcodec/Makefile
+@@ -373,6 +373,7 @@
+ OBJS-$(CONFIG_H264_VAAPI_ENCODER)      += vaapi_encode_h264.o h264_levels.o
+ OBJS-$(CONFIG_H264_VIDEOTOOLBOX_ENCODER) += videotoolboxenc.o
+ OBJS-$(CONFIG_H264_V4L2M2M_DECODER)    += v4l2_m2m_dec.o
++OBJS-$(CONFIG_H264_WAVE511_DECODER)     += wave511dec.o
+ OBJS-$(CONFIG_H264_V4L2M2M_ENCODER)    += v4l2_m2m_enc.o
+ OBJS-$(CONFIG_HAP_DECODER)             += hapdec.o hap.o
+ OBJS-$(CONFIG_HAP_ENCODER)             += hapenc.o hap.o
+@@ -1168,6 +1169,7 @@
+ SKIPHEADERS-$(CONFIG_LIBWEBP_ENCODER)  += libwebpenc_common.h
+ SKIPHEADERS-$(CONFIG_MEDIACODEC)       += mediacodecdec_common.h mediacodec_surface.h mediacodec_wrapper.h mediacodec_sw_buffer.h
+ SKIPHEADERS-$(CONFIG_MEDIAFOUNDATION)  += mf_utils.h
++SKIPHEADERS-$(CONFIG_WAVE511)          += wave511_ioctl.h
+ SKIPHEADERS-$(CONFIG_NVDEC)            += nvdec.h
+ SKIPHEADERS-$(CONFIG_NVENC)            += nvenc.h
+ SKIPHEADERS-$(CONFIG_QSV)              += qsv.h qsv_internal.h
+--- a/libavcodec/wave511dec.c
++++ b/libavcodec/wave511dec.c
+@@ -0,0 +1,1148 @@
++/*
++ * H.264 decoding on the StarFive JH7110 Wave511 block through the Beacon
++ * (Haiku) kernel driver /dev/video/wave511/<n>, with an in-process
++ * fallback to the software h264 decoder.
++ *
++ * Copyright (c) 2026 The Beacon Project
++ *
++ * This file is part of FFmpeg.
++ *
++ * FFmpeg is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * FFmpeg is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with FFmpeg; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
++ *
++ * Written from the FFmpeg 4.3 public and internal decoder API and the
++ * Beacon driver header wave511_ioctl.h (streaming ioctls, versions 6 and
++ * 7, docs/beacon/WAVE511-DECODE.md). No vendor (Chips&Media / StarFive) code
++ * and no Linux driver code is used here; the register-level work is in the
++ * Beacon kernel driver.
++ *
++ * Why this decoder is not marked AV_CODEC_CAP_HARDWARE: Firefox's
++ * FFmpegDataDecoder::FindSoftwareAVCodec() walks av_codec_iterate() and
++ * skips every codec with that flag (and every EXPERIMENTAL one). It takes
++ * the first remaining AV_CODEC_ID_H264 decoder, so this entry is listed
++ * before ff_h264_decoder in allcodecs.c and does not set that flag.
++ *
++ * Output is always AV_PIX_FMT_YUV420P, the format Firefox's software path
++ * accepts. Frames come from ff_get_buffer(), so Firefox's get_buffer2 hands
++ * us its shared-memory texture. With a version-7 driver the driver copies
++ * the picture straight into that frame (WAVE511_STREAM_GET_FRAME_PLANES,
++ * the frame's data[] and linesize[]): one copy from the VPU buffer to the
++ * texture. A version-6 driver gets the old path: the driver's tightly
++ * packed I420 picture lands in a bounce buffer and is copied into the
++ * frame plane by plane (two copies).
++ *
++ * Failure policy: every hardware error (a refused ioctl, a picture the
++ * firmware flags as broken, a stall, a sequence change) switches this
++ * context to the software decoder at once. Software replays the packets
++ * since the last keyframe and drops pictures the hardware already showed,
++ * so the caller (Firefox) never sees a hardware error.
++ */
++
++#include <dirent.h>
++#include <errno.h>
++#include <fcntl.h>
++#include <stdlib.h>
++#include <string.h>
++#include <unistd.h>
++
++#include "libavutil/avstring.h"
++#include "libavutil/common.h"
++#include "libavutil/cpu.h"
++#include "libavutil/imgutils.h"
++#include "libavutil/internal.h"
++#include "libavutil/opt.h"
++#include "libavutil/time.h"
++
++#include "avcodec.h"
++#include "bsf.h"
++#include "decode.h"
++#include "internal.h"
++
++/* The Beacon driver contract, verbatim copy of
++ * src/add-ons/kernel/drivers/video/wave511_jh7110/wave511_ioctl.h (MIT). */
++#include "wave511_ioctl.h"
++
++#define W511_DEV_DIR            "/dev/video/wave511"
++#define W511_TAG_SLOTS          256     /* tags alive: PTS FIFO + DPB + queue */
++#define W511_FIFO_LIMIT         40      /* AUs fed without a picture; driver FIFO is 64 */
++#define W511_WAIT_US            20000   /* DECODE wait when we must block */
++#define W511_STALL_US           3000000 /* no progress this long = hardware error */
++#define W511_MAX_FRAME_BYTES    (1920 * 1920 * 3 / 2)
++#define W511_REPLAY_MAX_PKTS    600
++#define W511_REPLAY_MAX_BYTES   (8 * 1024 * 1024)
++#define W511_PENDING_MAX        16
++
++/* Internal: "a hardware call failed, fail over"; never returned to the caller. */
++#define W511_HWERR              FFERRTAG('W','5','1','1')
++
++typedef struct W511Ts {
++    int64_t tag;
++    int64_t pts, dts, duration, pos;
++    int     key;
++} W511Ts;
++
++typedef struct W511Context {
++    const AVClass *class;
++
++    /* options */
++    char *device;           /* "auto" or a path */
++    int   force_sw;         /* 1: never touch the hardware */
++    int   sw_direct;        /* 1: software path uses the caller's get_buffer2 */
++    int   queue_frames;     /* wave511_stream_open.queue_frames */
++    int   ring_kib;         /* wave511_stream_open.ring_kib */
++    int   err_failover;     /* WAVE511_FRAME_ERROR pictures switch to software */
++    /* read-only, for test tools: av_opt_get_int(.., AV_OPT_SEARCH_CHILDREN) */
++    int     hw_active;
++    int64_t hw_frames;
++
++    /* hardware state */
++    int      fd;            /* -1 when not on the hardware */
++    char     path[256];
++    AVPacket pkt;           /* pulled from the bsf, not yet (fully) fed */
++    int      have_pkt;
++    int      pkt_off;       /* bytes of pkt already accepted by the ring */
++    int      need_headers;  /* feed the Annex-B SPS/PPS before the next AU */
++    int      draining;      /* bsf reported EOF */
++    int      eos_fed;
++    int      hw_end;        /* DECODE reported WAVE511_SF_END */
++    int      seq_changed;   /* DECODE reported WAVE511_SF_SEQ_CHANGED */
++    int      no_progress;   /* last loop moved nothing: wait in DECODE */
++    int      vpu_wants_data;/* last DECODE said WAVE511_SF_NEED_DATA */
++    int64_t  stall_start;
++    int64_t  next_tag;
++    int64_t  fifo_used;     /* PTS-flagged AUs fed minus pictures decoded */
++    W511Ts   ts[W511_TAG_SLOTS];
++    uint8_t *bounce;
++    size_t   bounce_size;
++    int      api;           /* driver ioctl version in use: 6 or 7 */
++    int      hw_ready;      /* frames_ready from the last DECODE (api 7) */
++    int64_t  last_out_pts;
++
++    /* packets since the last keyframe, replayed into software on failover */
++    AVPacket *replay;
++    int       replay_count;
++    size_t    replay_bytes;
++    int       replay_overflow;
++
++    /* software state */
++    AVCodecContext *sw;
++    int             sw_eos_sent;
++    int             sw_open_error;  /* failover could not open software */
++    int             skip_upto_pts_valid;
++    int64_t         skip_upto_pts;
++    AVFrame        *pending[W511_PENDING_MAX];  /* frames made during replay */
++    int             pending_head, pending_count;
++} W511Context;
++
++/* ------------------------------------------------------------------ */
++/* small helpers                                                       */
++
++/* Haiku: ioctl() returns -1 with errno = the driver's status_t. The driver
++ * copies the result block back to user memory on failure too. */
++static status_t w511_ioctl(int fd, uint32 op, void *arg, size_t len)
++{
++    if (ioctl(fd, op, arg, len) < 0)
++        return errno ? errno : B_ERROR;
++    return B_OK;
++}
++
++static int w511_open_device(AVCodecContext *avctx, const char *path)
++{
++    W511Context *s = avctx->priv_data;
++    struct wave511_info info;
++    struct wave511_stream_open op;
++    status_t st;
++    int fd;
++
++    /* One descriptor at a time: a second open() fails with B_BUSY. */
++    fd = open(path, O_RDWR | O_CLOEXEC);
++    if (fd < 0) {
++        st = errno;
++        av_log(avctx, AV_LOG_VERBOSE, "%s: open failed (%s)\n", path,
++               st == B_BUSY ? "busy, another decoder owns it" : strerror(st));
++        return st == B_BUSY ? AVERROR(EBUSY) : AVERROR(ENODEV);
++    }
++
++    /* A version-6 driver fills only the first 16 bytes (version 6); a
++     * version-7 driver fills the whole struct for a buffer this size. */
++    memset(&info, 0, sizeof(info));
++    st = w511_ioctl(fd, WAVE511_GET_INFO, &info, sizeof(info));
++    if (st == B_OK && info.version == 6) {
++        s->api = 6;
++    } else if (st == B_OK && info.version >= 7 &&
++               info.min_version <= WAVE511_IOCTL_VERSION) {
++        /* A newer driver that still accepts version 7 calls. */
++        s->api = (info.features & WAVE511_FEATURE_FRAME_PLANES) ? 7 : 6;
++        if (s->api == 6 && info.min_version > 6)
++            s->api = 0;
++    } else {
++        s->api = 0;
++    }
++    if (!s->api) {
++        av_log(avctx, AV_LOG_VERBOSE, "%s: driver ioctl version %u (min %u), "
++               "need 6 or %d\n", path, st == B_OK ? info.version : 0,
++               st == B_OK ? info.min_version : 0, WAVE511_IOCTL_VERSION);
++        close(fd);
++        return AVERROR(ENOSYS);
++    }
++
++    /* B_OK at once when the firmware already runs. */
++    st = w511_ioctl(fd, WAVE511_LOAD_FIRMWARE, NULL, 0);
++    if (st != B_OK) {
++        av_log(avctx, AV_LOG_VERBOSE, "%s: LOAD_FIRMWARE failed (%s)\n",
++               path, strerror(st));
++        close(fd);
++        return AVERROR(ENODEV);
++    }
++
++    memset(&op, 0, sizeof(op));
++    op.version      = s->api;   /* a version-6 driver insists on 6 */
++    op.codec        = WAVE511_CODEC_H264;
++    op.max_width    = 0;    /* driver maximum, 1920 */
++    op.max_height   = 0;
++    op.queue_frames = s->queue_frames;
++    op.ring_kib     = s->ring_kib;
++    st = w511_ioctl(fd, WAVE511_STREAM_OPEN, &op, sizeof(op));
++    if (st != B_OK) {
++        av_log(avctx, AV_LOG_VERBOSE, "%s: STREAM_OPEN refused (%s)\n",
++               path, strerror(st));
++        close(fd);
++        return st == B_BUSY ? AVERROR(EBUSY) : AVERROR(ENODEV);
++    }
++
++    av_log(avctx, AV_LOG_INFO, "Wave511: hardware decode on %s (product 0x%x, "
++           "ioctl v%d, %s)\n", path, info.product_code, s->api,
++           s->api >= 7 ? "direct copy into frames" : "bounce buffer");
++    av_strlcpy(s->path, path, sizeof(s->path));
++    s->fd = fd;
++    s->hw_active = 1;
++    s->need_headers = 1;
++    s->hw_ready = 0;
++    return 0;
++}
++
++/* Try the named device, or every node under /dev/video/wave511. */
++static int w511_find_device(AVCodecContext *avctx)
++{
++    W511Context *s = avctx->priv_data;
++    DIR *dir;
++    struct dirent *de;
++    char path[256];
++    int ret = AVERROR(ENODEV);
++
++    if (s->device && strcmp(s->device, "auto"))
++        return w511_open_device(avctx, s->device);
++
++    dir = opendir(W511_DEV_DIR);
++    if (!dir)
++        return AVERROR(ENODEV);
++    while ((de = readdir(dir))) {
++        if (de->d_name[0] == '.')
++            continue;
++        snprintf(path, sizeof(path), W511_DEV_DIR "/%s", de->d_name);
++        ret = w511_open_device(avctx, path);
++        if (!ret)
++            break;
++    }
++    closedir(dir);
++    return ret;
++}
++
++static void w511_log_stats(AVCodecContext *avctx)
++{
++    W511Context *s = avctx->priv_data;
++    struct wave511_stream_info info;
++
++    if (s->fd < 0)
++        return;
++    memset(&info, 0, sizeof(info));
++    if (w511_ioctl(s->fd, WAVE511_STREAM_INFO, &info, sizeof(info)) != B_OK)
++        return;
++    av_log(avctx, AV_LOG_VERBOSE,
++           "Wave511: %ux%u, %u decoded, %u fetched, %u dropped, %u errors, "
++           "%u starvations, VPU %"PRId64" us, copy %"PRId64" us (Flush64 %"PRId64
++           " us), last error %d\n",
++           info.display_width, info.display_height, info.frames_decoded,
++           info.frames_fetched, info.frames_dropped, info.frame_errors,
++           info.starvations, (int64_t)info.decode_usecs,
++           (int64_t)info.copy_usecs,
++           s->api >= 7 ? (int64_t)info.flush_usecs : (int64_t)-1,
++           (int)info.last_error);
++}
++
++/* close() ends the stream; the driver tears the instance down in free. */
++static void w511_close_device(AVCodecContext *avctx)
++{
++    W511Context *s = avctx->priv_data;
++
++    if (s->fd >= 0) {
++        w511_log_stats(avctx);
++        close(s->fd);
++        s->fd = -1;
++    }
++    s->hw_active = 0;
++}
++
++static void w511_ts_put(W511Context *s, int64_t tag, const AVPacket *pkt)
++{
++    W511Ts *t = &s->ts[tag % W511_TAG_SLOTS];
++    t->tag      = tag;
++    t->pts      = pkt->pts;
++    t->dts      = pkt->dts;
++    t->duration = pkt->duration;
++    t->pos      = pkt->pos;
++    t->key      = !!(pkt->flags & AV_PKT_FLAG_KEY);
++}
++
++static const W511Ts *w511_ts_get(W511Context *s, int64_t tag)
++{
++    const W511Ts *t;
++    if (tag <= 0)
++        return NULL;
++    t = &s->ts[tag % W511_TAG_SLOTS];
++    return t->tag == tag ? t : NULL;
++}
++
++static void w511_replay_clear(W511Context *s)
++{
++    for (int i = 0; i < s->replay_count; i++)
++        av_packet_unref(&s->replay[i]);
++    s->replay_count    = 0;
++    s->replay_bytes    = 0;
++    s->replay_overflow = 0;
++}
++
++/* Keep a reference to every packet since the last keyframe. */
++static void w511_replay_add(W511Context *s, const AVPacket *pkt)
++{
++    if (pkt->flags & AV_PKT_FLAG_KEY)
++        w511_replay_clear(s);
++    if (s->replay_overflow)
++        return;
++    if (s->replay_count >= W511_REPLAY_MAX_PKTS ||
++        s->replay_bytes + pkt->size > W511_REPLAY_MAX_BYTES ||
++        av_packet_ref(&s->replay[s->replay_count], pkt) < 0) {
++        w511_replay_clear(s);
++        s->replay_overflow = 1;   /* software restarts at the next IDR */
++        return;
++    }
++    s->replay_count++;
++    s->replay_bytes += pkt->size;
++}
++
++static void w511_pending_clear(W511Context *s)
++{
++    while (s->pending_count) {
++        av_frame_free(&s->pending[s->pending_head]);
++        s->pending_head = (s->pending_head + 1) % W511_PENDING_MAX;
++        s->pending_count--;
++    }
++    s->pending_head = 0;
++}
++
++/* After a failover, pictures the hardware already showed are dropped. */
++static int w511_already_shown(W511Context *s, const AVFrame *f)
++{
++    if (!s->skip_upto_pts_valid)
++        return 0;
++    if (f->pts != AV_NOPTS_VALUE && f->pts <= s->skip_upto_pts)
++        return 1;
++    s->skip_upto_pts_valid = 0;
++    return 0;
++}
++
++/* ------------------------------------------------------------------ */
++/* software path: a private h264 context, fed the bsf output           */
++
++static const AVCodec *w511_sw_codec(void)
++{
++    const AVCodec *c;
++    void *it = NULL;
++    while ((c = av_codec_iterate(&it))) {
++        if (c->id == AV_CODEC_ID_H264 && av_codec_is_decoder(c) &&
++            !strcmp(c->name, "h264"))
++            return c;
++    }
++    return NULL;
++}
++
++static int w511_sw_open(AVCodecContext *avctx)
++{
++    W511Context *s = avctx->priv_data;
++    const AVCodec *codec = w511_sw_codec();
++    const AVCodecParameters *par = avctx->internal->bsf ?
++                                   avctx->internal->bsf->par_out : NULL;
++    AVCodecContext *sw;
++    int ret;
++
++    if (!codec) {
++        av_log(avctx, AV_LOG_ERROR, "software h264 decoder not built\n");
++        return AVERROR_DECODER_NOT_FOUND;
++    }
++    sw = avcodec_alloc_context3(codec);
++    if (!sw)
++        return AVERROR(ENOMEM);
++
++    /* The packets we pass on are Annex-B (after h264_mp4toannexb), so the
++     * inner decoder gets the bsf's Annex-B extradata, not the avcC. */
++    if (par && par->extradata_size > 0) {
++        sw->extradata = av_mallocz(par->extradata_size + AV_INPUT_BUFFER_PADDING_SIZE);
++        if (!sw->extradata) {
++            avcodec_free_context(&sw);
++            return AVERROR(ENOMEM);
++        }
++        memcpy(sw->extradata, par->extradata, par->extradata_size);
++        sw->extradata_size = par->extradata_size;
++    }
++
++    sw->width           = avctx->width;
++    sw->height          = avctx->height;
++    sw->flags           = avctx->flags;
++    sw->flags2          = avctx->flags2;
++    sw->pkt_timebase    = avctx->pkt_timebase;
++    sw->max_pixels      = avctx->max_pixels;
++    sw->err_recognition = avctx->err_recognition;
++    sw->thread_type     = avctx->thread_type;
++    /* AV_CODEC_CAP_AUTO_THREADS on this codec keeps the caller's count. */
++    sw->thread_count    = avctx->thread_count > 0 ? avctx->thread_count
++                                                   : FFMIN(av_cpu_count(), 4);
++    if (s->sw_direct && avctx->get_buffer2 &&
++        avctx->get_buffer2 != avcodec_default_get_buffer2) {
++        /* Firefox's GetVideoBuffer reads only fields of the context it is
++         * given and casts ->opaque back to its decoder, so passing the
++         * inner context with the outer opaque keeps its shared-memory
++         * zero-copy path. */
++        sw->get_buffer2 = avctx->get_buffer2;
++        sw->opaque      = avctx->opaque;
++        sw->thread_safe_callbacks = avctx->thread_safe_callbacks;
++    }
++    sw->get_format = avctx->get_format;
++
++    ret = avcodec_open2(sw, codec, NULL);
++    if (ret < 0) {
++        avcodec_free_context(&sw);
++        return ret;
++    }
++    s->sw = sw;
++    s->sw_eos_sent = 0;
++    av_log(avctx, AV_LOG_INFO, "Wave511: software h264 (%d threads)\n",
++           sw->thread_count);
++    return 0;
++}
++
++static void w511_copy_sw_props(AVCodecContext *avctx, const AVCodecContext *sw)
++{
++    avctx->pix_fmt              = sw->pix_fmt;
++    avctx->width                = sw->width;
++    avctx->height               = sw->height;
++    avctx->coded_width          = sw->coded_width;
++    avctx->coded_height         = sw->coded_height;
++    avctx->sample_aspect_ratio  = sw->sample_aspect_ratio;
++    avctx->color_range          = sw->color_range;
++    avctx->color_primaries      = sw->color_primaries;
++    avctx->color_trc            = sw->color_trc;
++    avctx->colorspace           = sw->colorspace;
++    avctx->chroma_sample_location = sw->chroma_sample_location;
++    avctx->profile              = sw->profile;
++    avctx->level                = sw->level;
++    avctx->has_b_frames         = sw->has_b_frames;
++}
++
++/* Take every frame the inner decoder has; keep the new ones for output. */
++static void w511_sw_stash(AVCodecContext *avctx, AVFrame *tmp)
++{
++    W511Context *s = avctx->priv_data;
++
++    while (avcodec_receive_frame(s->sw, tmp) == 0) {
++        AVFrame *f;
++        if (w511_already_shown(s, tmp) || s->pending_count >= W511_PENDING_MAX ||
++            !(f = av_frame_alloc())) {
++            av_frame_unref(tmp);
++            continue;
++        }
++        av_frame_move_ref(f, tmp);
++        s->pending[(s->pending_head + s->pending_count) % W511_PENDING_MAX] = f;
++        s->pending_count++;
++    }
++}
++
++/* Send one packet to the inner decoder; on EAGAIN take its frames first. */
++static int w511_sw_send(AVCodecContext *avctx, const AVPacket *pkt, AVFrame *tmp)
++{
++    W511Context *s = avctx->priv_data;
++    int ret = AVERROR(EAGAIN);
++
++    for (int i = 0; i < 64 && ret == AVERROR(EAGAIN); i++) {
++        ret = avcodec_send_packet(s->sw, pkt);
++        if (ret == AVERROR(EAGAIN))
++            w511_sw_stash(avctx, tmp);
++    }
++    return ret;
++}
++
++/* The inner avcodec_receive_frame() already freed its FrameDecodeData.
++ * This codec has AV_CODEC_CAP_DR1, so decode.c asserts every returned frame
++ * carries one: attach a fresh (empty) one. */
++static int w511_sw_out(AVFrame *frame)
++{
++    int ret = ff_attach_decode_data(frame);
++    if (ret < 0)
++        av_frame_unref(frame);
++    return ret;
++}
++
++static int w511_sw_receive(AVCodecContext *avctx, AVFrame *frame)
++{
++    W511Context *s = avctx->priv_data;
++    AVPacket pkt = { 0 };
++    int ret;
++
++    for (;;) {
++        if (s->pending_count) {
++            AVFrame *f = s->pending[s->pending_head];
++            s->pending[s->pending_head] = NULL;
++            s->pending_head = (s->pending_head + 1) % W511_PENDING_MAX;
++            s->pending_count--;
++            av_frame_move_ref(frame, f);
++            av_frame_free(&f);
++            w511_copy_sw_props(avctx, s->sw);
++            return w511_sw_out(frame);
++        }
++
++        ret = avcodec_receive_frame(s->sw, frame);
++        if (ret == 0) {
++            if (w511_already_shown(s, frame)) {
++                av_frame_unref(frame);
++                continue;
++            }
++            w511_copy_sw_props(avctx, s->sw);
++            return w511_sw_out(frame);
++        }
++        if (ret != AVERROR(EAGAIN))
++            return ret;                     /* EOF or a software error */
++
++        ret = ff_decode_get_packet(avctx, &pkt);
++        if (ret == AVERROR_EOF) {
++            if (s->sw_eos_sent)
++                return AVERROR_EOF;
++            s->sw_eos_sent = 1;
++            ret = avcodec_send_packet(s->sw, NULL);
++            if (ret < 0 && ret != AVERROR_EOF)
++                return ret;
++            continue;
++        }
++        if (ret < 0)
++            return ret;                     /* EAGAIN: caller sends more */
++
++        ret = avcodec_send_packet(s->sw, &pkt);
++        av_packet_unref(&pkt);
++        if (ret < 0 && ret != AVERROR(EAGAIN))
++            return ret;
++    }
++}
++
++/* Leave the hardware for good: open software, replay the current GOP. */
++static int w511_failover(AVCodecContext *avctx, const char *why)
++{
++    W511Context *s = avctx->priv_data;
++    AVFrame *tmp;
++    int ret;
++
++    av_log(avctx, AV_LOG_WARNING, "Wave511: %s; switching to software\n", why);
++    w511_close_device(avctx);
++
++    ret = w511_sw_open(avctx);
++    if (ret < 0) {
++        s->sw_open_error = ret;
++        return ret;
++    }
++
++    if (s->last_out_pts != AV_NOPTS_VALUE) {
++        s->skip_upto_pts_valid = 1;
++        s->skip_upto_pts = s->last_out_pts;
++    }
++
++    tmp = av_frame_alloc();
++    if (!tmp)
++        return AVERROR(ENOMEM);
++    for (int i = 0; i < s->replay_count; i++)
++        w511_sw_send(avctx, &s->replay[i], tmp);
++    w511_replay_clear(s);
++    if (s->have_pkt) {
++        w511_sw_send(avctx, &s->pkt, tmp);
++        av_packet_unref(&s->pkt);
++        s->have_pkt = 0;
++    }
++    if (s->draining && !s->sw_eos_sent) {
++        /* The bsf already reported EOF: drain the inner decoder too. */
++        s->sw_eos_sent = 1;
++        w511_sw_send(avctx, NULL, tmp);
++    }
++    av_frame_free(&tmp);
++    return 0;
++}
++
++static int w511_failover_receive(AVCodecContext *avctx, AVFrame *frame,
++                                 const char *why)
++{
++    int ret = w511_failover(avctx, why);
++    if (ret < 0)
++        return ret;
++    return w511_sw_receive(avctx, frame);
++}
++
++/* ------------------------------------------------------------------ */
++/* hardware path                                                       */
++
++/* Feed bytes; returns bytes accepted or W511_HWERR. */
++static int w511_hw_feed(AVCodecContext *avctx, const uint8_t *data, int size,
++                        uint32 flags, int64_t pts, const char **why)
++{
++    W511Context *s = avctx->priv_data;
++    struct wave511_stream_feed f;
++    status_t st;
++
++    memset(&f, 0, sizeof(f));
++    f.data  = data;
++    f.size  = size;
++    f.flags = flags;
++    f.pts   = pts;
++    st = w511_ioctl(s->fd, WAVE511_STREAM_FEED, &f, sizeof(f));
++    if (st != B_OK) {
++        *why = st == B_NOT_ALLOWED ? "FEED not allowed" : "FEED failed";
++        av_log(avctx, AV_LOG_VERBOSE, "Wave511 FEED: %s\n", strerror(st));
++        return W511_HWERR;
++    }
++    if (f.accepted > (uint32)size) {
++        *why = "FEED accepted more than offered";
++        return W511_HWERR;
++    }
++    return f.accepted;
++}
++
++/* Annex-B SPS/PPS from the bsf, before the first AU and after FLUSH. */
++static int w511_hw_feed_headers(AVCodecContext *avctx, const char **why)
++{
++    const AVCodecParameters *par = avctx->internal->bsf ?
++                                   avctx->internal->bsf->par_out : NULL;
++    const uint8_t *p;
++    int n, done = 0;
++
++    if (!par || par->extradata_size < 4)
++        return 0;
++    p = par->extradata;
++    n = par->extradata_size;
++    if (!(p[0] == 0 && p[1] == 0 && (p[2] == 1 || (p[2] == 0 && p[3] == 1))))
++        return 0;   /* not Annex-B: the bsf puts SPS/PPS in front of IDRs */
++    /* The ring is empty after OPEN/FLUSH, so this goes in in one call. */
++    while (done < n) {
++        int ret = w511_hw_feed(avctx, p + done, n - done, 0, 0, why);
++        if (ret == W511_HWERR)
++            return ret;
++        if (ret == 0) {
++            *why = "ring full on SPS/PPS";
++            return W511_HWERR;
++        }
++        done += ret;
++    }
++    return 0;
++}
++
++/* Timestamps and counters for a picture the driver handed out. */
++static void w511_hw_frame_props(W511Context *s, AVFrame *frame, uint32 out_flags,
++                                int64_t pts, int w, int h)
++{
++    const W511Ts *t = (out_flags & WAVE511_FRAME_HAS_PTS) ? w511_ts_get(s, pts)
++                                                          : NULL;
++    if (t) {
++        frame->pts          = t->pts;
++        frame->pkt_dts      = t->dts;
++        frame->pkt_duration = t->duration;
++        frame->pkt_pos      = t->pos;
++        frame->key_frame    = t->key;
++        frame->pict_type    = t->key ? AV_PICTURE_TYPE_I : AV_PICTURE_TYPE_NONE;
++    } else {
++        frame->pts = frame->pkt_dts = AV_NOPTS_VALUE;
++        frame->key_frame = 0;
++        frame->pict_type = AV_PICTURE_TYPE_NONE;
++    }
++    frame->width  = w;
++    frame->height = h;
++    if (frame->pts != AV_NOPTS_VALUE)
++        s->last_out_pts = frame->pts;
++    s->hw_frames++;
++}
++
++/* Version 7: the driver copies the picture straight into the frame from
++ * ff_get_buffer() (Firefox's shared-memory texture), no bounce buffer.
++ * Asks only when the last DECODE reported a picture waiting, so no
++ * texture is allocated for nothing. Same returns as w511_hw_get_frame. */
++static int w511_hw_get_frame_planes(AVCodecContext *avctx, AVFrame *frame,
++                                    const char **why)
++{
++    W511Context *s = avctx->priv_data;
++    struct wave511_stream_frame_planes op;
++    status_t st = B_ERROR;
++    int ret;
++
++    if (s->hw_ready <= 0)
++        return AVERROR(EAGAIN);
++
++    if (avctx->width <= 0 || avctx->height <= 0) {
++        /* No size from the container: take the sequence's. */
++        struct wave511_stream_info info;
++        memset(&info, 0, sizeof(info));
++        if (w511_ioctl(s->fd, WAVE511_STREAM_INFO, &info, sizeof(info)) != B_OK ||
++            !info.display_width || !info.display_height ||
++            ff_set_dimensions(avctx, info.display_width, info.display_height) < 0) {
++            *why = "picture size unknown";
++            return W511_HWERR;
++        }
++    }
++    avctx->pix_fmt = AV_PIX_FMT_YUV420P;
++
++    for (int tries = 0; tries < 2; tries++) {
++        ret = ff_get_buffer(avctx, frame, 0);
++        if (ret < 0)
++            return ret;
++        memset(&op, 0, sizeof(op));
++        op.version    = WAVE511_IOCTL_VERSION;
++        op.format     = WAVE511_FMT_I420;
++        op.max_width  = frame->width;
++        op.max_height = frame->height;
++        for (int i = 0; i < 3; i++) {
++            if (!frame->data[i] || frame->linesize[i] <= 0) {
++                av_frame_unref(frame);
++                *why = "frame without planes";
++                return W511_HWERR;
++            }
++            op.plane[i]  = frame->data[i];
++            op.stride[i] = frame->linesize[i];
++        }
++        st = w511_ioctl(s->fd, WAVE511_STREAM_GET_FRAME_PLANES, &op, sizeof(op));
++        if (st != B_BUFFER_OVERFLOW)
++            break;
++        /* Larger than the frame we got: picture kept; resize, try again. */
++        av_frame_unref(frame);
++        if (tries || !op.width || !op.height ||
++            (size_t)op.width * op.height * 3 / 2 > W511_MAX_FRAME_BYTES ||
++            ff_set_dimensions(avctx, op.width, op.height) < 0) {
++            *why = "GET_FRAME_PLANES size out of range";
++            return W511_HWERR;
++        }
++    }
++    if (st == B_WOULD_BLOCK) {
++        av_frame_unref(frame);
++        s->hw_ready = 0;
++        return AVERROR(EAGAIN);
++    }
++    if (st != B_OK) {
++        av_frame_unref(frame);
++        av_log(avctx, AV_LOG_VERBOSE, "Wave511 GET_FRAME_PLANES: %s\n",
++               strerror(st));
++        *why = "GET_FRAME_PLANES failed";
++        return W511_HWERR;
++    }
++    s->hw_ready--;
++    if ((op.out_flags & WAVE511_FRAME_ERROR) && s->err_failover) {
++        av_frame_unref(frame);
++        *why = "picture with a decode error";
++        return W511_HWERR;
++    }
++    if ((int)op.width != avctx->width || (int)op.height != avctx->height) {
++        /* Smaller than the frame (it still holds it); later frames match. */
++        if (ff_set_dimensions(avctx, op.width, op.height) < 0) {
++            av_frame_unref(frame);
++            *why = "picture size refused";
++            return W511_HWERR;
++        }
++    }
++    w511_hw_frame_props(s, frame, op.out_flags, op.pts, op.width, op.height);
++    return 0;
++}
++
++/* One picture out: 0, AVERROR(EAGAIN) (none waiting), W511_HWERR, or a
++ * non-hardware error from ff_get_buffer(). */
++static int w511_hw_get_frame(AVCodecContext *avctx, AVFrame *frame,
++                             const char **why)
++{
++    W511Context *s = avctx->priv_data;
++    struct wave511_stream_frame op;
++    const uint8_t *src;
++    status_t st = B_ERROR;
++    int w, h, cw, ch, ret;
++    size_t need;
++
++    if (s->api >= 7)
++        return w511_hw_get_frame_planes(avctx, frame, why);
++
++    if (!s->bounce) {
++        /* Never pass NULL: that drops the picture. A small buffer makes the
++         * driver report the size it needs (B_BUFFER_OVERFLOW). */
++        s->bounce = av_malloc(4096);
++        if (!s->bounce)
++            return AVERROR(ENOMEM);
++        s->bounce_size = 4096;
++    }
++
++    for (int tries = 0; tries < 3; tries++) {
++        memset(&op, 0, sizeof(op));
++        op.format = WAVE511_FMT_I420;
++        op.buffer = s->bounce;
++        op.size   = s->bounce_size;
++        st = w511_ioctl(s->fd, WAVE511_STREAM_GET_FRAME, &op, sizeof(op));
++        if (st == B_WOULD_BLOCK)
++            return AVERROR(EAGAIN);
++        if (st != B_BUFFER_OVERFLOW)
++            break;
++        if (op.bytes <= s->bounce_size || op.bytes > W511_MAX_FRAME_BYTES) {
++            *why = "GET_FRAME size out of range";
++            return W511_HWERR;
++        }
++        av_freep(&s->bounce);
++        s->bounce_size = 0;
++        s->bounce = av_malloc(op.bytes);
++        if (!s->bounce)
++            return AVERROR(ENOMEM);
++        s->bounce_size = op.bytes;
++    }
++    if (st != B_OK) {
++        av_log(avctx, AV_LOG_VERBOSE, "Wave511 GET_FRAME: %s\n", strerror(st));
++        *why = "GET_FRAME failed";
++        return W511_HWERR;
++    }
++    if ((op.out_flags & WAVE511_FRAME_ERROR) && s->err_failover) {
++        *why = "picture with a decode error";
++        return W511_HWERR;
++    }
++
++    w  = op.width;
++    h  = op.height;
++    cw = (w + 1) >> 1;
++    ch = (h + 1) >> 1;
++    need = (size_t)w * h + 2 * (size_t)cw * ch;
++    if (w <= 0 || h <= 0 || need > op.bytes || need > s->bounce_size) {
++        *why = "GET_FRAME returned a bad size";
++        return W511_HWERR;
++    }
++    if (w != avctx->width || h != avctx->height) {
++        if (ff_set_dimensions(avctx, w, h) < 0) {
++            *why = "picture size refused";
++            return W511_HWERR;
++        }
++    }
++    avctx->pix_fmt = AV_PIX_FMT_YUV420P;
++
++    ret = ff_get_buffer(avctx, frame, 0);
++    if (ret < 0)
++        return ret;
++
++    src = s->bounce;
++    av_image_copy_plane(frame->data[0], frame->linesize[0], src, w, w, h);
++    src += (size_t)w * h;
++    av_image_copy_plane(frame->data[1], frame->linesize[1], src, cw, cw, ch);
++    src += (size_t)cw * ch;
++    av_image_copy_plane(frame->data[2], frame->linesize[2], src, cw, cw, ch);
++
++    w511_hw_frame_props(s, frame, op.out_flags, op.pts, w, h);
++    return 0;
++}
++
++static int w511_hw_receive(AVCodecContext *avctx, AVFrame *frame)
++{
++    W511Context *s = avctx->priv_data;
++    struct wave511_stream_decode d;
++    const char *why = "hardware error";
++    status_t st;
++    int ret;
++
++    for (;;) {
++        int progress = 0;
++
++        /* 1. a picture waiting? */
++        ret = w511_hw_get_frame(avctx, frame, &why);
++        if (ret == 0) {
++            s->stall_start = 0;
++            return 0;
++        }
++        if (ret == W511_HWERR)
++            return w511_failover_receive(avctx, frame, why);
++        if (ret != AVERROR(EAGAIN))
++            return ret;
++
++        /* 2. the stream is over (or changed): all its pictures are out */
++        if (s->seq_changed)
++            return w511_failover_receive(avctx, frame, "sequence changed");
++        if (s->hw_end)
++            return AVERROR_EOF;
++
++        /* 3. pull the next AU. The bsf must be empty whenever we return
++         * EAGAIN: Firefox treats EAGAIN from send_packet as an error. */
++        if (!s->have_pkt && !s->draining) {
++            ret = ff_decode_get_packet(avctx, &s->pkt);
++            if (ret == AVERROR_EOF) {
++                s->draining = 1;
++            } else if (ret == AVERROR(EAGAIN)) {
++                if (s->fifo_used < W511_FIFO_LIMIT || s->vpu_wants_data)
++                    return ret;
++                /* Too many AUs without a picture: wait for the VPU. */
++            } else if (ret < 0) {
++                return ret;
++            } else {
++                s->have_pkt = 1;
++                s->pkt_off  = 0;
++            }
++        }
++
++        /* 4. feed */
++        if (s->need_headers) {
++            if (w511_hw_feed_headers(avctx, &why) == W511_HWERR)
++                return w511_failover_receive(avctx, frame, why);
++            s->need_headers = 0;
++        }
++        if (s->have_pkt && (s->fifo_used < W511_FIFO_LIMIT || s->no_progress)) {
++            /* One AU per PTS-flagged FEED; the tag goes in as the PTS and
++             * comes back with the displayed picture. The flag only counts
++             * on the call that takes the last byte, so retries keep it. */
++            int64_t tag = s->next_tag + 1;
++            ret = w511_hw_feed(avctx, s->pkt.data + s->pkt_off,
++                               s->pkt.size - s->pkt_off, WAVE511_FEED_PTS,
++                               tag, &why);
++            if (ret == W511_HWERR) {
++                /* After END (e.g. a sequence change) FEED is refused:
++                 * look at the state, drain what is there, then fail over. */
++                memset(&d, 0, sizeof(d));
++                if (w511_ioctl(s->fd, WAVE511_STREAM_DECODE, &d, sizeof(d)) == B_OK &&
++                    (d.status_flags & WAVE511_SF_END)) {
++                    s->hw_ready = d.frames_ready;
++                    s->hw_end = 1;
++                    s->seq_changed = 1; /* more data waits: not a real end */
++                    continue;
++                }
++                return w511_failover_receive(avctx, frame, why);
++            }
++            if (ret > 0)
++                progress = 1;
++            s->pkt_off += ret;
++            if (s->pkt_off >= s->pkt.size) {
++                s->next_tag = tag;
++                w511_ts_put(s, tag, &s->pkt);
++                w511_replay_add(s, &s->pkt);
++                av_packet_unref(&s->pkt);
++                s->have_pkt = 0;
++                s->fifo_used++;
++            }
++        } else if (s->draining && !s->have_pkt && !s->eos_fed) {
++            if (w511_hw_feed(avctx, NULL, 0, WAVE511_FEED_EOS, 0, &why) == W511_HWERR)
++                return w511_failover_receive(avctx, frame, why);
++            s->eos_fed = 1;
++            progress = 1;
++        }
++
++        /* 5. decode: look once while the caller can send more, wait when
++         * we hold data the ring cannot take, at the end, or when stuck */
++        memset(&d, 0, sizeof(d));
++        d.timeout_us = (s->have_pkt || s->eos_fed || s->no_progress ||
++                        s->fifo_used >= W511_FIFO_LIMIT) ? W511_WAIT_US : 0;
++        d.max_pictures = 0;
++        st = w511_ioctl(s->fd, WAVE511_STREAM_DECODE, &d, sizeof(d));
++        if (st != B_OK) {
++            av_log(avctx, AV_LOG_VERBOSE, "Wave511 DECODE: %s\n", strerror(st));
++            return w511_failover_receive(avctx, frame, "DECODE failed");
++        }
++        s->hw_ready = d.frames_ready;
++        if (d.pictures) {
++            progress = 1;
++            s->fifo_used = FFMAX(0, s->fifo_used - (int64_t)d.pictures);
++        }
++        if (d.status_flags & WAVE511_SF_FRAME_READY)
++            progress = 1;
++        if (d.status_flags & WAVE511_SF_SEQ_CHANGED)
++            s->seq_changed = 1;
++        s->vpu_wants_data = !!(d.status_flags & WAVE511_SF_NEED_DATA);
++        if (d.status_flags & WAVE511_SF_END) {
++            s->hw_end = 1;
++            progress = 1;
++        }
++        /* The VPU asks for data and we hold some: let it in even past the
++         * FIFO limit (AUs without a picture would otherwise wedge us). */
++        if ((d.status_flags & WAVE511_SF_NEED_DATA) && s->have_pkt)
++            s->no_progress = 1;
++        else
++            s->no_progress = !progress;
++
++        if (progress) {
++            s->stall_start = 0;
++        } else {
++            int64_t now = av_gettime_relative();
++            if (!s->stall_start)
++                s->stall_start = now;
++            else if (now - s->stall_start > W511_STALL_US)
++                return w511_failover_receive(avctx, frame, "decoder stalled");
++        }
++    }
++}
++
++/* ------------------------------------------------------------------ */
++/* AVCodec callbacks                                                   */
++
++static int w511_receive_frame(AVCodecContext *avctx, AVFrame *frame)
++{
++    W511Context *s = avctx->priv_data;
++    if (s->sw)
++        return w511_sw_receive(avctx, frame);
++    if (s->fd < 0)
++        return s->sw_open_error ? s->sw_open_error : AVERROR_BUG;
++    return w511_hw_receive(avctx, frame);
++}
++
++static av_cold int w511_init(AVCodecContext *avctx)
++{
++    W511Context *s = avctx->priv_data;
++    const char *env = getenv("BEACON_WAVE511");
++    int ret;
++
++    s->fd = -1;
++    s->last_out_pts = AV_NOPTS_VALUE;
++    av_init_packet(&s->pkt);
++    s->pkt.data = NULL;
++    s->pkt.size = 0;
++    s->replay = av_mallocz_array(W511_REPLAY_MAX_PKTS, sizeof(*s->replay));
++    if (!s->replay)
++        return AVERROR(ENOMEM);
++    for (int i = 0; i < W511_REPLAY_MAX_PKTS; i++)
++        av_init_packet(&s->replay[i]);
++
++    /* Firefox cannot pass AVOptions, so an environment switch exists:
++     * BEACON_WAVE511=0 forces software, a path selects one node. */
++    if (env && !strcmp(env, "0"))
++        s->force_sw = 1;
++    else if (env && env[0] == '/') {
++        av_freep(&s->device);
++        s->device = av_strdup(env);
++    }
++
++    if (!s->force_sw) {
++        ret = w511_find_device(avctx);
++        if (ret == 0) {
++            avctx->pix_fmt = AV_PIX_FMT_YUV420P;
++            return 0;
++        }
++        av_log(avctx, AV_LOG_INFO, "Wave511 unavailable (%s)\n", av_err2str(ret));
++    }
++    return w511_sw_open(avctx);
++}
++
++static av_cold int w511_close(AVCodecContext *avctx)
++{
++    W511Context *s = avctx->priv_data;
++
++    w511_close_device(avctx);
++    av_packet_unref(&s->pkt);
++    if (s->replay) {
++        w511_replay_clear(s);
++        av_freep(&s->replay);
++    }
++    w511_pending_clear(s);
++    av_freep(&s->bounce);
++    s->bounce_size = 0;
++    avcodec_free_context(&s->sw);
++    return 0;
++}
++
++static void w511_flush(AVCodecContext *avctx)
++{
++    W511Context *s = avctx->priv_data;
++
++    av_packet_unref(&s->pkt);
++    s->have_pkt = 0;
++    s->pkt_off = 0;
++    s->draining = 0;
++    s->eos_fed = 0;
++    s->hw_end = 0;
++    s->no_progress = 0;
++    s->vpu_wants_data = 0;
++    s->stall_start = 0;
++    s->fifo_used = 0;
++    s->skip_upto_pts_valid = 0;
++    s->last_out_pts = AV_NOPTS_VALUE;
++    w511_replay_clear(s);
++    w511_pending_clear(s);
++
++    if (s->sw) {
++        avcodec_flush_buffers(s->sw);
++        s->sw_eos_sent = 0;
++    } else if (s->fd >= 0) {
++        /* Seek: drops the ring, queued pictures and the PTS queue. The
++         * instance may be recreated, so SPS/PPS go in again first. */
++        s->need_headers = 1;
++        s->hw_ready = 0;
++        if (s->seq_changed) {
++            /* The driver keeps reporting the change; start in software. */
++            w511_failover(avctx, "sequence changed (at flush)");
++        } else if (w511_ioctl(s->fd, WAVE511_STREAM_FLUSH, NULL, 0) != B_OK) {
++            w511_failover(avctx, "FLUSH failed");
++        }
++    }
++}
++
++#define OFFSET(x) offsetof(W511Context, x)
++#define VD AV_OPT_FLAG_VIDEO_PARAM | AV_OPT_FLAG_DECODING_PARAM
++#define RO AV_OPT_FLAG_VIDEO_PARAM | AV_OPT_FLAG_DECODING_PARAM | \
++           AV_OPT_FLAG_EXPORT | AV_OPT_FLAG_READONLY
++static const AVOption w511_options[] = {
++    { "device",       "Wave511 node, or auto", OFFSET(device), AV_OPT_TYPE_STRING, { .str = "auto" }, 0, 0, VD },
++    { "force_sw",     "never use the hardware", OFFSET(force_sw), AV_OPT_TYPE_BOOL, { .i64 = 0 }, 0, 1, VD },
++    { "sw_direct",    "software fallback decodes into the caller's buffers",
++                      OFFSET(sw_direct), AV_OPT_TYPE_BOOL, { .i64 = 1 }, 0, 1, VD },
++    { "queue_frames", "decoded pictures the driver may hold, 0 = driver default (2)",
++                      OFFSET(queue_frames), AV_OPT_TYPE_INT, { .i64 = 4 }, 0, 8, VD },
++    { "ring_kib",     "bitstream ring in KiB, 0 = driver default (1024)",
++                      OFFSET(ring_kib), AV_OPT_TYPE_INT, { .i64 = 0 }, 0, 16384, VD },
++    { "err_failover", "switch to software on a picture the VPU reports as broken",
++                      OFFSET(err_failover), AV_OPT_TYPE_BOOL, { .i64 = 1 }, 0, 1, VD },
++    { "hw_active",    "1 while the hardware decodes (read-only)",
++                      OFFSET(hw_active), AV_OPT_TYPE_INT, { .i64 = 0 }, 0, 1, RO },
++    { "hw_frames",    "pictures the hardware produced (read-only)",
++                      OFFSET(hw_frames), AV_OPT_TYPE_INT64, { .i64 = 0 }, 0, INT64_MAX, RO },
++    { NULL }
++};
++
++static const AVClass w511_class = {
++    .class_name = "h264_wave511",
++    .item_name  = av_default_item_name,
++    .option     = w511_options,
++    .version    = LIBAVUTIL_VERSION_INT,
++};
++
++AVCodec ff_h264_wave511_decoder = {
++    .name           = "h264_wave511",
++    .long_name      = NULL_IF_CONFIG_SMALL("H.264 on Wave511 (Beacon) with software fallback"),
++    .type           = AVMEDIA_TYPE_VIDEO,
++    .id             = AV_CODEC_ID_H264,
++    .priv_data_size = sizeof(W511Context),
++    .priv_class     = &w511_class,
++    .init           = w511_init,
++    .close          = w511_close,
++    .receive_frame  = w511_receive_frame,
++    .flush          = w511_flush,
++    .bsfs           = "h264_mp4toannexb",
++    /* Not AV_CODEC_CAP_HARDWARE and not EXPERIMENTAL: see the top comment. */
++    .capabilities   = AV_CODEC_CAP_DELAY | AV_CODEC_CAP_DR1 |
++                      AV_CODEC_CAP_AVOID_PROBING | AV_CODEC_CAP_AUTO_THREADS,
++    .caps_internal  = FF_CODEC_CAP_SETS_PKT_DTS | FF_CODEC_CAP_INIT_CLEANUP,
++    .pix_fmts       = (const enum AVPixelFormat[]) { AV_PIX_FMT_YUV420P,
++                                                     AV_PIX_FMT_NONE },
++    .wrapper_name   = "wave511",
++};
+--- a/libavcodec/wave511_ioctl.h
++++ b/libavcodec/wave511_ioctl.h
+@@ -0,0 +1,417 @@
++/*
++ * SPDX-License-Identifier: MIT
++ *
++ * Copyright 2026, The Beacon Project.
++ *
++ * ioctl contract between /dev/video/wave511/<n> and the userland test
++ * wave511_h264_test. One call decodes one whole H.264 Annex-B stream
++ * held in user memory and reports the first displayed frame. It is a
++ * hardware proof, not the media-kit interface.
++ *
++ * This file contains no third-party code.
++ */
++#ifndef WAVE511_JH7110_IOCTL_H
++#define WAVE511_JH7110_IOCTL_H
++
++
++#include <Drivers.h>
++#include <SupportDefs.h>
++
++
++#define WAVE511_IOCTL_VERSION		7
++// Oldest version STREAM_OPEN and DECODE_TEST still accept.
++#define WAVE511_IOCTL_MIN_VERSION	6
++// wave511_info was this size up to version 6. GET_INFO with a buffer of
++// this size (and less than sizeof(wave511_info)) reports version 6, so
++// version-6 clients that test for equality keep working.
++#define WAVE511_INFO_V6_SIZE		16
++
++enum {
++	// buffer: wave511_info
++	WAVE511_GET_INFO = B_DEVICE_OP_CODES_END + 0x5110,
++	// buffer: wave511_decode_test
++	WAVE511_DECODE_TEST,
++	// no buffer: load chagall.bin from /boot/home and run INIT_VPU.
++	// Returns B_OK when already running. After a failed init the
++	// decoder is held in reset and later calls return B_BUSY until
++	// the next boot.
++	WAVE511_LOAD_FIRMWARE,
++
++	// Version 6: streaming decode (docs/beacon/WAVE511-DECODE.md "API").
++	// One decoder session per open file descriptor; a second open()
++	// returns B_BUSY. All calls on one descriptor are serialised.
++	// buffer: wave511_stream_open. Creates the decoder instance (tears
++	// down an earlier stream on this descriptor first).
++	WAVE511_STREAM_OPEN,
++	// buffer: wave511_stream_feed. Appends Annex-B bytes to the ring.
++	WAVE511_STREAM_FEED,
++	// buffer: wave511_stream_decode. INIT_SEQ when needed, then DEC_PIC
++	// while data, time and free frame buffers allow.
++	WAVE511_STREAM_DECODE,
++	// buffer: wave511_stream_frame. Copies out the next displayed picture.
++	WAVE511_STREAM_GET_FRAME,
++	// no buffer. Seek: drops queued data, pending pictures and the
++	// decoder's reference frames; the sequence (frame buffers) is kept.
++	WAVE511_STREAM_FLUSH,
++	// buffer: wave511_stream_info.
++	WAVE511_STREAM_INFO,
++
++	// Version 7: buffer: wave511_stream_frame_planes. Like GET_FRAME, but
++	// copies straight into caller planes with caller strides (e.g. the
++	// AVFrame from ff_get_buffer), so the caller needs no bounce buffer.
++	WAVE511_STREAM_GET_FRAME_PLANES,
++};
++
++
++// Stage reached by the decode test. A failure reports the stage that
++// failed in `stage` and the status in `status`.
++enum {
++	WAVE511_STAGE_NONE = 0,
++	WAVE511_STAGE_CHECK,		// firmware running, arguments valid
++	WAVE511_STAGE_VPU_INFO,		// W5_QUERY GET_VPU_INFO
++	WAVE511_STAGE_ALLOC,		// DMA areas
++	WAVE511_STAGE_CREATE,		// W5_CREATE_INSTANCE
++	WAVE511_STAGE_INIT_SEQ,		// W5_INIT_SEQ and its interrupt
++	WAVE511_STAGE_SEQ_RESULT,	// W5_QUERY GET_RESULT after INIT_SEQ
++	WAVE511_STAGE_SET_FB,		// W5_SET_FB, linear then compressed
++	WAVE511_STAGE_DEC_PIC,		// W5_DEC_ENC_PIC loop
++	WAVE511_STAGE_DESTROY,		// W5_DESTROY_INSTANCE
++	WAVE511_STAGE_DONE
++};
++
++
++struct wave511_info {
++	uint32	version;			// out: WAVE511_IOCTL_VERSION
++	uint32	product_code;		// out: word at 0x1044 (0 if not read)
++	uint32	firmware_running;	// out: 1 after chagall.bin init succeeded
++	uint32	vcpu_pc;			// out: W5_VCPU_CUR_PC (0 if not read)
++
++	// Version 7. Filled only when the GET_INFO buffer holds the whole
++	// struct; with WAVE511_INFO_V6_SIZE bytes `version` reads 6.
++	uint32	min_version;		// out: WAVE511_IOCTL_MIN_VERSION
++	uint32	features;			// out: WAVE511_FEATURE_*
++	uint32	reserved[2];
++};
++
++
++// wave511_info::features (version 7)
++enum {
++	WAVE511_FEATURE_FRAME_PLANES	= 1u << 0,	// STREAM_GET_FRAME_PLANES
++};
++
++
++struct wave511_decode_test {
++	// in
++	uint32		version;		// WAVE511_IOCTL_VERSION
++	uint32		stream_size;	// bytes at `stream`, at most 64 MiB (fed through a 1 MiB ring)
++	const void*	stream;			// Annex-B H.264, whole clip
++	uint32		max_frames;		// stop after this many DEC_PIC results
++	uint32		display_width;	// from the avc1 box, for the checksum
++	uint32		display_height;
++	void*		y_out;			// optional: display_width*display_height
++	uint32		y_out_size;		//   bytes of the first displayed luma
++
++	// out
++	uint32		stage;			// WAVE511_STAGE_*
++	int32		status;			// status_t of the failing stage, or B_OK
++	uint32		fail_reason;	// W5_RET_FAIL_REASON or W5_RET_DEC_ERR_INFO
++	uint32		fw_version;		// W5_RET_FW_VERSION
++	uint32		product_name;	// W5_RET_PRODUCT_NAME, four ASCII bytes
++	uint32		pic_width;		// W5_RET_DEC_PIC_SIZE after INIT_SEQ
++	uint32		pic_height;
++	uint32		min_fb;			// W5_RET_DEC_NUM_REQUIRED_FB
++	uint32		frames_decoded;	// DEC_PIC results with decoded index >= 0
++	uint32		frames_displayed;	// results with display index >= 0
++	uint32		first_y_fnv1a;	// FNV-1a 32 over the first displayed luma,
++								// display_width x display_height, row order
++	uint32		first_y_untouched;	// 1 if that luma still held the fill byte
++	bigtime_t	decode_usecs;	// wall time of the DEC_PIC loop
++
++	// Version 2: diagnostic options. All zero = the version 1 behaviour.
++	// in
++	uint32		flags;			// WAVE511_TF_*
++	uint32		ring_kib;		// bitstream ring, KiB; 0 = 1024
++	uint32		work_kib;		// work buffer, KiB; 0 = 1784
++	uint32		bs_option_set;	// bits ORed into W5_BS_OPTION
++	// out
++	uint32		consumed_bytes;	// how far the VPU read pointer moved
++	uint32		fills;			// ring fills that copied data
++	uint32		timeout_pc;		// W5_VCPU_CUR_PC at a timeout, else 0
++	uint32		timeout_reason;	// W5_VPU_VINT_REASON at a timeout
++	// cache self-test (WAVE511_TF_SELFTEST), microseconds for 1 MiB
++	uint32		st_warm_us;		// read, lines already cached
++	uint32		st_flushed_us;	// read right after Flush64 of every line
++	uint32		st_evicted_us;	// read after streaming 4 MiB through L2
++	uint32		st_data_ok;		// 1 if the pattern survived the flush
++
++	// Version 3: stall diagnosis (2026-12-03, mid-stream DEC_PIC that is
++	// queued but never starts).
++	// in
++	uint32		extra_fb;		// frame buffers beyond min_fb + 1 (0..8)
++	// out
++	uint32		rescues;		// timeouts a rescue step resolved
++	uint32		rescue_kinds;	// OR of WAVE511_RESCUE_* that worked
++	uint32		disp_leak_max;	// most display flags still set after
++								// our UPDATE_DISP_FLAG (should be 0)
++	uint32		report_max;		// most reports left after GET_RESULT
++	uint32		timeout_disp_idc;	// display flags at the first timeout
++	uint32		timeout_queue;	// W5_RET_QUEUE_STATUS at the first timeout
++	uint32		timeout_debug;	// GET_DEBUG_INFO primary reason, or
++								// 0xffffffff if the query was refused
++
++	// Version 4: task-buffer budget diagnosis (2026-12-03). Every stall
++	// so far fits bytes consumed + frames x ~3 bytes per macroblock of
++	// about 4 MiB, the shape of VLC/param data that is never reused.
++	// in
++	uint32		task_pct;		// task buffer size in percent of
++								// vlc*vlc_num + param*cq_depth; 0 = 100
++								// (50..400)
++	uint32		vlc_num;		// VLC buffers in the task layout;
++								// 0 = 3, the StarFive SDK value (1..4)
++	// out
++	uint32		task_bytes;		// task buffer size given to SET_FB
++	uint32		vlc_bytes;		// W5_RET_VLC_BUF_SIZE from INIT_SEQ
++	uint32		param_bytes;	// W5_RET_PARAM_BUF_SIZE from INIT_SEQ
++	uint32		task_hw;		// highest non-zero byte + 1 in the task
++								// buffer at the end (or first timeout)
++	uint32		work_hw;		// same for the work buffer
++
++	// Version 5 (2026-12-03): chagall.bin is the StarFive vendor-SDK
++	// firmware, whose SDK uses VLC_BUF_NUM 3 and COMMAND_QUEUE_DEPTH 4.
++	// The Linux wave5 values (2 and 2) leave the firmware's linear task
++	// pointer running into the end of the buffer. See WAVE511-DECODE.md.
++	// in
++	uint32		cq_depth;		// command queue depth given to
++								// CREATE_INSTANCE and used in the task
++								// size; 0 = 4 (1..4)
++};
++
++
++// Rescue steps tried, in this order, when a DEC_PIC times out (version 3).
++enum {
++	// GET_RESULT for reports the firmware still holds, then wait again.
++	WAVE511_RESCUE_REPORT	= 1u << 0,
++	// Clear the display flags the firmware still reports set, then wait.
++	WAVE511_RESCUE_DISP		= 1u << 1,
++	// Clear every display flag (all registered buffers), then wait.
++	WAVE511_RESCUE_ALL_DISP	= 1u << 2,
++};
++
++
++// Diagnostic flags for wave511_decode_test::flags (version 2).
++enum {
++	// Before each DEC_PIC, stream 4 MiB of a dummy cached area through the
++	// 2 MiB L2 so every dirty line is written back (the effect StarFive's
++	// sifive_ccache_flush_entire() has for buffers of 512 KiB and more).
++	WAVE511_TF_EVICT_L2		= 1u << 0,
++	// Before each DEC_PIC, Flush64 the whole bitstream ring.
++	WAVE511_TF_FLUSH_RING	= 1u << 1,
++	// Before each DEC_PIC, Flush64 every frame/task buffer.
++	WAVE511_TF_FLUSH_FRAMES	= 1u << 2,
++	// W5_BS_OPTION without BSOPTION_ENABLE_EXPLICIT_END.
++	WAVE511_TF_NO_EXPLICIT_END = 1u << 3,
++	// Do not rewrite W5_BS_RD_PTR before each DEC_PIC (write ptr only).
++	WAVE511_TF_NO_RD_REWRITE = 1u << 4,
++	// Program secondary-AXI base 0 with size 0 at CREATE_INSTANCE.
++	WAVE511_TF_SECAXI_ZERO	= 1u << 5,
++	// Log read/write pointers and bytes consumed for every picture.
++	WAVE511_TF_VERBOSE		= 1u << 6,
++	// Run the CPU cache self-test first (results in st_*), then decode.
++	WAVE511_TF_SELFTEST		= 1u << 7,
++	// Version 3: after every picture clear the display flag of every
++	// registered buffer, not only the one just displayed.
++	WAVE511_TF_HEAL_DISP	= 1u << 8,
++	// Version 3: on a DEC_PIC timeout fail at once (no rescue steps).
++	WAVE511_TF_NO_RESCUE	= 1u << 9,
++};
++
++
++// #pragma mark - version 6: streaming decode
++
++
++enum {
++	WAVE511_CODEC_H264	= 1,
++};
++
++// wave511_stream_frame::format. Both are 8-bit 4:2:0, tightly packed
++// (no row padding), cropped to the display size: Y is width x height,
++// each chroma plane (I420: Cb then Cr) is ((width+1)/2) x ((height+1)/2),
++// NV12 has one interleaved CbCr plane of (width+1)/2 pairs per row.
++enum {
++	WAVE511_FMT_I420	= 0,
++	WAVE511_FMT_NV12	= 1,
++};
++
++// wave511_stream_info::phase
++enum {
++	WAVE511_PHASE_IDLE = 0,	// descriptor open, no WAVE511_STREAM_OPEN yet
++	WAVE511_PHASE_OPEN,		// instance created, waiting for data
++	WAVE511_PHASE_SEQ,		// INIT_SEQ running
++	WAVE511_PHASE_READY,	// frame buffers registered
++	WAVE511_PHASE_PIC,		// one DEC_PIC running
++	WAVE511_PHASE_END,		// end of stream (or sequence change) reached
++	WAVE511_PHASE_FAILED,	// see last_error; WAVE511_STREAM_OPEN again
++};
++
++struct wave511_stream_open {
++	uint32	version;		// in: WAVE511_IOCTL_VERSION
++	uint32	codec;			// in: WAVE511_CODEC_H264
++	uint32	max_width;		// in: refuse larger streams; 0 = 1920
++	uint32	max_height;		// in: 0 = 1920
++	uint32	queue_frames;	// in: decoded pictures the driver may hold
++							// for WAVE511_STREAM_GET_FRAME; 0 = 2 (1..8)
++	uint32	ring_kib;		// in: bitstream ring, KiB; 0 = 1024
++							// (64..16384)
++	uint32	flags;			// in: version 6: must be 0; version 7:
++							// WAVE511_OPEN_* (test switches)
++	uint32	reserved[5];
++};
++
++// wave511_stream_open::flags (version 7). Both are A/B test switches for
++// the copy-out cost; production callers pass 0.
++enum {
++	// Before a copy-out, issue the Flush64 stores back to back with one
++	// fence at the end instead of a fence after every line (the order
++	// Linux sifive_ccache uses). Trust it only after --ref-yuv runs match.
++	WAVE511_OPEN_FLUSH_ONE_FENCE	= 1u << 0,
++	// Copy-out with user_memcpy per row (the kernel's generic memcpy, the
++	// version-6 code) instead of the unrolled 64-byte copy.
++	WAVE511_OPEN_PLAIN_COPY			= 1u << 1,
++};
++
++// Feed flags
++enum {
++	// No more data after these bytes. Takes effect only when every byte
++	// of this call was accepted.
++	WAVE511_FEED_EOS	= 1u << 0,
++	// `pts` belongs to the access unit in these bytes. Pushed once, when
++	// every byte of this call was accepted; pictures take PTS values in
++	// decode order, so feed one access unit per PTS-flagged call.
++	WAVE511_FEED_PTS	= 1u << 1,
++};
++
++struct wave511_stream_feed {
++	const void*	data;		// in: Annex-B bytes (user memory)
++	uint32		size;		// in: may be 0 (e.g. only WAVE511_FEED_EOS)
++	uint32		flags;		// in: WAVE511_FEED_*
++	int64		pts;		// in: with WAVE511_FEED_PTS, any unit
++	uint32		accepted;	// out: bytes copied; retry the rest later
++	uint32		ring_free;	// out: free ring bytes after this call
++};
++
++// wave511_stream_decode::status_flags
++enum {
++	WAVE511_SF_SEQ_READY	= 1u << 0,	// sequence known; STREAM_INFO valid
++	WAVE511_SF_NEED_DATA	= 1u << 1,	// feed more (or WAVE511_FEED_EOS)
++	WAVE511_SF_FRAME_READY	= 1u << 2,	// frames_ready > 0
++	WAVE511_SF_QUEUE_FULL	= 1u << 3,	// take frames before decoding on
++	WAVE511_SF_BUSY			= 1u << 4,	// a picture is still decoding
++	WAVE511_SF_END			= 1u << 5,	// stream ended; drain frames
++	WAVE511_SF_SEQ_CHANGED	= 1u << 6,	// new SPS size/profile: drain the
++										// frames, then STREAM_OPEN again
++};
++
++struct wave511_stream_decode {
++	uint32	timeout_us;		// in: longest wait for the VPU in this call;
++							// 0 = look once, never sleep (max 2000000)
++	uint32	max_pictures;	// in: DEC_PIC results to take; 0 = no limit
++	uint32	status_flags;	// out: WAVE511_SF_*
++	uint32	pictures;		// out: DEC_PIC results taken in this call
++	uint32	frames_ready;	// out: pictures waiting for GET_FRAME
++	uint32	reserved;
++};
++
++// wave511_stream_frame::out_flags
++enum {
++	WAVE511_FRAME_HAS_PTS	= 1u << 0,	// `pts` came from a feed
++	WAVE511_FRAME_ERROR		= 1u << 1,	// the decoder reported an error
++										// for this picture (concealed)
++};
++
++// Returns B_WOULD_BLOCK when no picture is waiting, B_BUFFER_OVERFLOW
++// (picture kept, `bytes` = size needed) when `size` is too small.
++// buffer NULL drops the picture.
++struct wave511_stream_frame {
++	uint32	format;			// in: WAVE511_FMT_*
++	uint32	size;			// in: bytes at `buffer`
++	void*	buffer;			// in: user memory, or NULL
++	uint32	width;			// out: display (cropped) size
++	uint32	height;
++	uint32	bytes;			// out: bytes written (or needed)
++	uint32	sequence;		// out: display order, from 0 since OPEN/FLUSH
++	uint32	fb_index;		// out: frame buffer it came from
++	uint32	out_flags;		// out: WAVE511_FRAME_*
++	int64	pts;			// out: valid with WAVE511_FRAME_HAS_PTS
++	uint32	pic_type;		// out: W5_RET_DEC_PIC_TYPE of its decode
++	uint32	reserved;
++};
++
++struct wave511_stream_info {
++	uint32		version;		// out: WAVE511_IOCTL_VERSION
++	uint32		phase;			// out: WAVE511_PHASE_*
++	int32		last_error;		// out: status_t that failed the stream
++	uint32		fail_reason;	// out: firmware fail reason / error info
++	uint32		pic_width;		// out: coded size (W5_RET_DEC_PIC_SIZE)
++	uint32		pic_height;
++	uint32		crop_left;		// out: crop from the SPS
++	uint32		crop_right;
++	uint32		crop_top;
++	uint32		crop_bottom;
++	uint32		display_width;	// out: pic size minus crop
++	uint32		display_height;
++	uint32		min_fb;			// out: W5_RET_DEC_NUM_REQUIRED_FB
++	uint32		fb_count;		// out: frame buffers registered
++	uint32		stride;			// out: linear luma stride
++	uint32		profile;		// out: H.264 profile_idc
++	uint32		fw_version;		// out
++	uint32		ring_size;		// out: bytes
++	uint32		ring_free;		// out: bytes the next FEED can take
++	uint32		frames_decoded;	// out: since STREAM_OPEN
++	uint32		frames_displayed;
++	uint32		frames_fetched;	// out: copied out by GET_FRAME
++	uint32		frames_dropped;	// out: dropped by FLUSH or NULL buffer
++	uint32		frame_errors;	// out: pictures with an error report
++	uint32		starvations;	// out: BSBUF_EMPTY interrupts
++	uint32		queued;			// out: pictures waiting for GET_FRAME
++	uint64		bytes_fed;		// out
++	uint64		bytes_consumed;	// out: VPU read pointer progress
++	bigtime_t	decode_usecs;	// out: VPU time, DEC_PIC issue to done
++	bigtime_t	copy_usecs;		// out: time spent in GET_FRAME copies,
++								// Flush64 included
++	// Version 7 (was reserved; the struct size is unchanged).
++	bigtime_t	flush_usecs;	// out: the Flush64 part of copy_usecs
++	uint32		reserved[2];
++};
++
++
++// Version 7: WAVE511_STREAM_GET_FRAME_PLANES. Same queue and results as
++// WAVE511_STREAM_GET_FRAME: B_WOULD_BLOCK when no picture is waiting.
++// B_BUFFER_OVERFLOW keeps the picture when it is larger than max_width x
++// max_height or a stride is smaller than its plane row (width/height say
++// what is needed). B_BAD_ADDRESS keeps the picture when a plane is not
++// writable user memory. plane[0] NULL drops the picture.
++// Plane rows: Y `width` bytes x `height` rows; I420 Cb and Cr
++// (width+1)/2 bytes x (height+1)/2 rows each; NV12 CbCr (plane[1])
++// 2*((width+1)/2) bytes x (height+1)/2 rows, plane[2] unused.
++struct wave511_stream_frame_planes {
++	uint32	version;		// in: 7
++	uint32	format;			// in: WAVE511_FMT_*
++	uint32	max_width;		// in: largest display size the planes hold
++	uint32	max_height;
++	void*	plane[3];		// in: user memory
++	uint32	stride[3];		// in: bytes from one row to the next
++	uint32	flags;			// in: must be 0
++	uint32	width;			// out: display (cropped) size
++	uint32	height;
++	uint32	sequence;		// out: as wave511_stream_frame
++	uint32	fb_index;
++	uint32	out_flags;		// out: WAVE511_FRAME_*
++	uint32	pic_type;
++	int64	pts;			// out: valid with WAVE511_FRAME_HAS_PTS
++	uint32	flush_us;		// out: Flush64 time of this call
++	uint32	copy_us;		// out: copy time of this call, after the flush
++	uint32	reserved[4];
++};
++
++
++#endif	/* WAVE511_JH7110_IOCTL_H */
