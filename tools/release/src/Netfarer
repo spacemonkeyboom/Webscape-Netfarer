@@ -1,0 +1,74 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# Webscape Netfarer launcher (Beacon / Haiku riscv64).
+#   Netfarer [url ...]           modern interface (stock Firefox UI, Netfarer names)
+#   Netfarer --retro [url ...]   opt-in 1997-style interface, its own profile
+# Profiles and the log live in ~/config/settings/Netfarer, so the app folder can be
+# read-only (installed .hpkg) or anywhere (unpacked .tar.xz).
+# Env you may set: NF_NOJS=1 (retro: CSS only), NETFARER_COMPOSITOR= (empty: the stock
+# Firefox compositor), BEACON_WAVE511=0 (force software H.264).
+
+# Find the app folder, following symlinks (Deskbar entry, ~/config/bin link).
+self=$0
+while [ -L "$self" ]; do
+	l=$(readlink "$self")
+	case $l in /*) self=$l ;; *) self=$(dirname "$self")/$l ;; esac
+done
+D=$(cd "$(dirname "$self")" && pwd)
+
+S=$(finddir B_USER_SETTINGS_DIRECTORY 2>/dev/null || echo /boot/home/config/settings)/Netfarer
+mkdir -p "$S"
+
+export LIBRARY_PATH="$D/lib:$D/netfarer:%A/lib:/boot/system/lib:/boot/home/config/non-packaged/lib:/boot/home/config/lib:/boot/system/non-packaged/lib"
+export FONTCONFIG_FILE="$D/fonts/fonts.conf" FONTCONFIG_PATH="$D/fonts"
+# JIT reservation workaround (Sv39 mmap hint). The libxul in this bundle has the
+# source fix too; the preload is kept because every board test ran with it.
+export LD_PRELOAD="$D/mmapfix.so"
+export MOZ_CRASHREPORTER_DISABLE=1 MOZ_DISABLE_AUTO_SAFE_MODE=1
+# Video: H.264 through the bundled libavcodec (Wave511 hardware, software fallback).
+export MOZ_FFMPEG=1 MOZ_FFVPX_AUDIOONLY=1
+# Compositor/present switches that match the bundled libxul (written by make_release.sh).
+[ -f "$D/netfarer.env" ] && . "$D/netfarer.env"
+
+if [ "$1" = "--retro" ]; then
+	shift
+	R="$D/retro"
+	P="$S/retro-profile"
+	mkdir -p "$P/chrome/images"
+	# Re-copied every start so an update of the app updates the theme.
+	sed "s|file:///boot/home/nf/retro/page/welcome.html|file://$R/page/welcome.html|" \
+		"$R/profile/user.js" > "$P/user.js"
+	cp "$R/profile/chrome/userChrome.css" "$R/profile/chrome/nf-retro.uc.js" "$P/chrome/"
+	cp "$R"/profile/chrome/images/*.png "$P/chrome/images/"
+	[ -f "$P/xulstore.json" ] || cp "$R/profile/xulstore.json" "$P/xulstore.json"
+	# Personal-toolbar links: Firefox imports bookmarks.html on a new profile only.
+	[ -f "$P/places.sqlite" ] || cp "$R/profile/bookmarks.html" "$P/bookmarks.html"
+	# Optional JS layer (Search/Security buttons, clickable throbber, status bar):
+	# a two-file autoconfig stub in the app folder. It does nothing unless the
+	# profile sets netfarer.retro.enabled. Needs a writable app folder (.tar.xz
+	# install); the read-only .hpkg install gets the CSS-only retro look.
+	if [ -z "$NF_NOJS" ] && [ ! -f "$D/netfarer/nf-retro.cfg" ]; then
+		if cp "$R/app/nf-retro.cfg" "$D/netfarer/" 2>/dev/null &&
+			cp "$R/app/defaults/pref/nf-retro-autoconfig.js" "$D/netfarer/defaults/pref/" 2>/dev/null; then
+			echo "Netfarer: retro JS layer installed in $D/netfarer"
+		else
+			echo "Netfarer: app folder is read-only, retro runs CSS-only"
+		fi
+	fi
+	[ $# -eq 0 ] && set -- "file://$R/page/welcome.html"
+	LOG="$S/retro.log"
+else
+	P="$S/profile"
+	mkdir -p "$P"
+	LOG="$S/netfarer.log"
+fi
+
+[ -f "$LOG" ] && mv -f "$LOG" "$LOG.old"
+cd "$D/netfarer" || exit 1
+# Start the browser as its own team, not with exec: when the roster launches
+# this script (Deskbar, Tracker, `open URL` via the preferred app), it
+# pre-registers this team under the script's ref and signature. An exec'd
+# BApplication with Firefox's signature then fails to match that registration
+# and its message loop spins on the dead port (one core at 100%, and `quit`
+# cannot find the app).
+./netfarer --no-remote --profile "$P" "$@" > "$LOG" 2>&1 &

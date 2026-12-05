@@ -1,0 +1,37 @@
+{
+  "policies": {
+    "3rdparty": {
+      "Extensions": {
+        "uBlock0@raymondhill.net": {
+          "userSettings": [
+            [
+              "autoUpdate",
+              "false"
+            ],
+            [
+              "cnameUncloakEnabled",
+              "false"
+            ]
+          ],
+          "toOverwrite": {
+            "filterLists": [
+              "user-filters",
+              "ublock-filters",
+              "ublock-badware",
+              "ublock-privacy",
+              "ublock-unbreak",
+              "ublock-quick-fixes",
+              "easylist",
+              "easyprivacy"
+            ]
+          }
+        }
+      }
+    },
+    "ExtensionSettings": {
+      "uBlock0@raymondhill.net": {
+        "default_area": "menupanel"
+      }
+    }
+  }
+}

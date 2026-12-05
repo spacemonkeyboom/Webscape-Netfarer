@@ -1,0 +1,195 @@
+--- a/js/src/jit/riscv64/MacroAssembler-riscv64.h	2026-12-04 16:59:03.152315575 -0500
++++ b/js/src/jit/riscv64/MacroAssembler-riscv64.h	2026-12-04 16:59:34.193053212 -0500
+@@ -118,7 +118,7 @@
+ 
+   static bool SupportsFloatingPoint() { return true; }
+   static bool SupportsUnalignedAccesses() { return true; }
+-  static bool SupportsFastUnalignedFPAccesses() { return true; }
++  static bool SupportsFastUnalignedFPAccesses() { return false; }
+   static bool SupportsFloat64To16() { return HasZfhminExtension(); }
+   static bool SupportsFloat32To16() { return HasZfhminExtension(); }
+ 
+@@ -1056,6 +1056,17 @@
+   // U74 (~500 ns each), so code reading bytecode operands must not use them.
+   void loadBytewise(const Address& src, Register dest, uint32_t size,
+                     bool signExtend);
++  void loadBytewiseAny(const Address& src, Register dest, uint32_t size,
++                       bool signExtend) {
++    loadBytewise(src, dest, size, signExtend);
++  }
++  void loadBytewiseAny(const BaseIndex& src, Register dest, uint32_t size,
++                       bool signExtend);
++  void storeBytewise(Register src, const Address& dest, uint32_t size);
++  void storeBytewiseAny(Register src, const Address& dest, uint32_t size) {
++    storeBytewise(src, dest, size);
++  }
++  void storeBytewiseAny(Register src, const BaseIndex& dest, uint32_t size);
+ 
+   void tagValue(JSValueType type, Register payload, ValueOperand dest);
+ 
+@@ -1113,9 +1124,12 @@
+   FaultingCodeRange load16SignExtend(const Address& address, Register dest);
+   FaultingCodeRange load16SignExtend(const BaseIndex& src, Register dest);
+ 
++  // Beacon: misaligned lh/lw/ld/sh/sw/sd trap to firmware emulation on the
++  // SiFive U74 (~500 ns each), so the *Unaligned accessors (DataView, CacheIR
++  // typed-array/DataView stubs) use byte loads/stores.
+   template <typename S>
+   void load16UnalignedSignExtend(const S& src, Register dest) {
+-    load16SignExtend(src, dest);
++    loadBytewiseAny(src, dest, 2, true);
+   }
+ 
+   FaultingCodeRange load16ZeroExtend(const Address& address, Register dest);
+@@ -1123,7 +1137,7 @@
+ 
+   template <typename S>
+   void load16UnalignedZeroExtend(const S& src, Register dest) {
+-    load16ZeroExtend(src, dest);
++    loadBytewiseAny(src, dest, 2, false);
+   }
+ 
+   FaultingCodeRange load32(const Address& address, Register dest);
+@@ -1133,7 +1147,7 @@
+ 
+   template <typename S>
+   void load32Unaligned(const S& src, Register dest) {
+-    load32(src, dest);
++    loadBytewiseAny(src, dest, 4, true);
+   }
+ 
+   FaultingCodeRange load64(const Address& address, Register64 dest) {
+@@ -1168,7 +1182,8 @@
+ 
+   template <typename S>
+   FaultingCodeRange load64Unaligned(const S& src, Register64 dest) {
+-    return load64(src, dest);
++    loadBytewiseAny(src, dest.reg, 8, false);
++    return FaultingCodeRange();
+   }
+ 
+   FaultingCodeRange loadPtr(const Address& address, Register dest);
+@@ -1190,7 +1205,8 @@
+ 
+   template <typename T>
+   FaultingCodeRange store16Unaligned(Register src, const T& dest) {
+-    return store16(src, dest);
++    storeBytewiseAny(src, dest, 2);
++    return FaultingCodeRange();
+   }
+ 
+   FaultingCodeRange store32(Register src, AbsoluteAddress address);
+@@ -1207,7 +1223,7 @@
+ 
+   template <typename T>
+   void store32Unaligned(Register src, const T& dest) {
+-    store32(src, dest);
++    storeBytewiseAny(src, dest, 4);
+   }
+ 
+   FaultingCodeRange store64(Imm64 imm, Address address) {
+@@ -1226,7 +1242,8 @@
+ 
+   template <typename T>
+   FaultingCodeRange store64Unaligned(Register64 src, const T& dest) {
+-    return store64(src, dest);
++    storeBytewiseAny(src.reg, dest, 8);
++    return FaultingCodeRange();
+   }
+ 
+   template <typename T>
+--- a/js/src/jit/riscv64/MacroAssembler-riscv64.cpp	2026-12-04 16:59:03.152315575 -0500
++++ b/js/src/jit/riscv64/MacroAssembler-riscv64.cpp	2026-12-04 16:59:34.197053308 -0500
+@@ -1496,6 +1496,43 @@
+   }
+ }
+ 
++void MacroAssemblerRiscv64Compat::loadBytewiseAny(const BaseIndex& src,
++                                                  Register dest, uint32_t size,
++                                                  bool signExtend) {
++  UseScratchRegisterScope temps(this);
++  Address addr = computeScaledAddress(src, temps);
++  loadBytewise(addr, dest, size, signExtend);
++}
++
++void MacroAssemblerRiscv64Compat::storeBytewise(Register src,
++                                                const Address& dest,
++                                                uint32_t size) {
++  MOZ_ASSERT(size == 2 || size == 4 || size == 8);
++  UseScratchRegisterScope temps(this);
++  Register base = dest.base;
++  int32_t offset = dest.offset;
++  if (!is_int12(offset) || !is_int12(offset + int32_t(size) - 1)) {
++    Register addr = temps.Acquire();
++    asMasm().computeEffectiveAddress(dest, addr);
++    base = addr;
++    offset = 0;
++  }
++  Register tmp = temps.Acquire();
++  sb(src, base, offset);
++  for (uint32_t i = 1; i < size; i++) {
++    srli(tmp, src, 8 * i);
++    sb(tmp, base, offset + i);
++  }
++}
++
++void MacroAssemblerRiscv64Compat::storeBytewiseAny(Register src,
++                                                   const BaseIndex& dest,
++                                                   uint32_t size) {
++  UseScratchRegisterScope temps(this);
++  Address addr = computeScaledAddress(dest, temps);
++  storeBytewise(src, addr, size);
++}
++
+ FaultingCodeRange MacroAssemblerRiscv64::ma_load(Register dest, Address address,
+                                                  LoadStoreSize size,
+                                                  LoadStoreExtension extension) {
+--- a/js/src/jit/MacroAssembler.cpp	2026-12-04 16:59:03.156315669 -0500
++++ b/js/src/jit/MacroAssembler.cpp	2026-12-04 16:59:34.197053308 -0500
+@@ -1234,7 +1234,15 @@
+   size_t byteLength = StringCharsByteLength(str);
+ 
+   size_t pos = 0;
+-  for (size_t stride : {8, 4, 2, 1}) {
++#ifdef JS_CODEGEN_RISCV64
++  // Beacon: the input chars can be at any offset (dependent strings, trailing
++  // compares), and misaligned loads trap to firmware emulation on the U74, so
++  // compare one character at a time.
++  std::initializer_list<size_t> strides = {encodingSize};
++#else
++  std::initializer_list<size_t> strides = {8, 4, 2, 1};
++#endif
++  for (size_t stride : strides) {
+     while (byteLength >= stride) {
+       Address addr(stringChars, pos * encodingSize);
+       switch (stride) {
+--- a/js/src/jit/CodeGenerator.cpp	2026-12-04 17:13:29.476848581 -0500
++++ b/js/src/jit/CodeGenerator.cpp	2026-12-04 17:13:29.492848959 -0500
+@@ -19564,8 +19564,14 @@
+ 
+   // Directly load if no byte swap is needed and the platform supports unaligned
+   // accesses for the access.  (Such support is assumed for integer types.)
++#ifdef JS_CODEGEN_RISCV64
++  // Beacon: misaligned integer loads trap to firmware emulation on the U74;
++  // only single-byte loads go direct, wider ones use the bytewise path.
++  if (noSwap && Scalar::byteSize(storageType) == 1) {
++#else
+   if (noSwap && (!Scalar::isFloatingType(storageType) ||
+                  MacroAssembler::SupportsFastUnalignedFPAccesses())) {
++#endif
+     Label fail;
+     source.match([&](const auto& source) {
+       masm.loadFromTypedArray(storageType, source, out, temp1, temp2, &fail,
+@@ -19881,8 +19887,12 @@
+   // Directly store if no byte swap is needed and the platform supports
+   // unaligned accesses for the access.  (Such support is assumed for integer
+   // types.)
++#ifdef JS_CODEGEN_RISCV64
++  if (noSwap && Scalar::byteSize(writeType) == 1) {
++#else
+   if (noSwap && (!Scalar::isFloatingType(writeType) ||
+                  MacroAssembler::SupportsFastUnalignedFPAccesses())) {
++#endif
+     dest.match([&](const auto& dest) {
+       StoreToTypedArray(masm, writeType, value, dest, temp, volatileRegs);
+     });

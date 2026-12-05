@@ -1,0 +1,150 @@
+--- a/js/src/jit/riscv64/MacroAssembler-riscv64.h	2026-11-16 12:18:22.000000000 -0500
++++ b/js/src/jit/riscv64/MacroAssembler-riscv64.h	2026-12-04 15:14:58.185108608 -0500
+@@ -1048,9 +1048,15 @@
+   void loadValue(const BaseIndex& src, ValueOperand val);
+ 
+   void loadUnalignedValue(const Address& src, ValueOperand dest) {
+-    loadValue(src, dest);
++    loadBytewise(src, dest.valueReg(), 8, false);
+   }
+ 
++  // Loads |size| bytes at a possibly misaligned address with byte loads.
++  // Misaligned lw/ld trap to firmware emulation on cores such as the SiFive
++  // U74 (~500 ns each), so code reading bytecode operands must not use them.
++  void loadBytewise(const Address& src, Register dest, uint32_t size,
++                    bool signExtend);
++
+   void tagValue(JSValueType type, Register payload, ValueOperand dest);
+ 
+   void pushValue(ValueOperand val);
+--- a/js/src/jit/riscv64/MacroAssembler-riscv64.cpp	2026-11-16 12:18:22.000000000 -0500
++++ b/js/src/jit/riscv64/MacroAssembler-riscv64.cpp	2026-12-04 15:14:58.185108608 -0500
+@@ -1466,6 +1466,36 @@
+   return ma_loadFloat16(dest, address);
+ }
+ 
++void MacroAssemblerRiscv64Compat::loadBytewise(const Address& src,
++                                               Register dest, uint32_t size,
++                                               bool signExtend) {
++  MOZ_ASSERT(size == 2 || size == 4 || size == 8);
++  UseScratchRegisterScope temps(this);
++  Register base = src.base;
++  int32_t offset = src.offset;
++  if (!is_int12(offset) || !is_int12(offset + int32_t(size) - 1)) {
++    Register addr = temps.Acquire();
++    asMasm().computeEffectiveAddress(src, addr);
++    base = addr;
++    offset = 0;
++  }
++  Register acc = dest == base ? temps.Acquire() : dest;
++  Register tmp = temps.Acquire();
++  lbu(acc, base, offset);
++  for (uint32_t i = 1; i < size; i++) {
++    if (signExtend && i == size - 1) {
++      lb(tmp, base, offset + i);
++    } else {
++      lbu(tmp, base, offset + i);
++    }
++    slli(tmp, tmp, 8 * i);
++    or_(acc, acc, tmp);
++  }
++  if (acc != dest) {
++    mv(dest, acc);
++  }
++}
++
+ FaultingCodeRange MacroAssemblerRiscv64::ma_load(Register dest, Address address,
+                                                  LoadStoreSize size,
+                                                  LoadStoreExtension extension) {
+--- a/js/src/jit/BaselineCodeGen.cpp	2026-11-16 12:18:22.000000000 -0500
++++ b/js/src/jit/BaselineCodeGen.cpp	2026-12-04 15:15:20.277436096 -0500
+@@ -505,7 +505,11 @@
+ 
+ static void LoadUint16Operand(MacroAssembler& masm, Register dest) {
+   Register pc = LoadBytecodePC(masm, dest);
++#ifdef JS_CODEGEN_RISCV64
++  masm.loadBytewise(Address(pc, sizeof(jsbytecode)), dest, 2, false);
++#else
+   masm.load16ZeroExtend(Address(pc, sizeof(jsbytecode)), dest);
++#endif
+ }
+ 
+ static void LoadConstantCompareOperand(MacroAssembler& masm,
+@@ -523,19 +527,31 @@
+ 
+ static void LoadInt32Operand(MacroAssembler& masm, Register dest) {
+   Register pc = LoadBytecodePC(masm, dest);
++#ifdef JS_CODEGEN_RISCV64
++  masm.loadBytewise(Address(pc, sizeof(jsbytecode)), dest, 4, true);
++#else
+   masm.load32(Address(pc, sizeof(jsbytecode)), dest);
++#endif
+ }
+ 
+ static void LoadInt32OperandSignExtendToPtr(MacroAssembler& masm, Register pc,
+                                             Register dest) {
++#ifdef JS_CODEGEN_RISCV64
++  masm.loadBytewise(Address(pc, sizeof(jsbytecode)), dest, 4, true);
++#else
+   masm.load32SignExtendToPtr(Address(pc, sizeof(jsbytecode)), dest);
++#endif
+ }
+ 
+ static void LoadUint24Operand(MacroAssembler& masm, size_t offset,
+                               Register dest) {
+   // Load the opcode and operand, then left shift to discard the opcode.
+   Register pc = LoadBytecodePC(masm, dest);
++#ifdef JS_CODEGEN_RISCV64
++  masm.loadBytewise(Address(pc, offset), dest, 4, true);
++#else
+   masm.load32(Address(pc, offset), dest);
++#endif
+   masm.rshift32(Imm32(8), dest);
+ }
+ 
+@@ -5915,11 +5931,20 @@
+   Address lowAddr(pcReg, sizeof(jsbytecode) + TableSwitchOpLowOffset);
+   Address highAddr(pcReg, sizeof(jsbytecode) + TableSwitchOpHighOffset);
+ 
++#ifdef JS_CODEGEN_RISCV64
++  // Jump to default if val > high.
++  masm.loadBytewise(highAddr, scratch2, 4, true);
++  masm.branch32(Assembler::LessThan, scratch2, dest, &jumpToDefault);
++
++  // Jump to default if val < low.
++  masm.loadBytewise(lowAddr, scratch2, 4, true);
++#else
+   // Jump to default if val > high.
+   masm.branch32(Assembler::LessThan, highAddr, dest, &jumpToDefault);
+ 
+   // Jump to default if val < low.
+   masm.load32(lowAddr, scratch2);
++#endif
+   masm.branch32(Assembler::GreaterThan, scratch2, dest, &jumpToDefault);
+ 
+   // index := val - low.
+--- a/js/src/jit/JitContext.cpp	2026-11-16 12:18:22.000000000 -0500
++++ b/js/src/jit/JitContext.cpp	2026-12-04 15:15:20.277436096 -0500
+@@ -143,6 +143,11 @@
+   bool supportsUnaligned = MacroAssembler::SupportsUnalignedAccesses();
+   JitOptions.supportsUnalignedAccesses = supportsUnaligned;
+   JitOptions.enable_regexp_unaligned_accesses = supportsUnaligned;
++#ifdef JS_CODEGEN_RISCV64
++  // Misaligned loads trap to firmware emulation on common RISC-V cores (U74),
++  // so irregexp must not load several characters at unaligned offsets.
++  JitOptions.enable_regexp_unaligned_accesses = false;
++#endif
+ 
+ #ifdef NIGHTLY_BUILD
+   JitOptions.js_regexp_buffer_boundaries =
+--- a/js/src/irregexp/RegExpNativeMacroAssembler.cpp	2026-11-16 12:18:22.000000000 -0500
++++ b/js/src/irregexp/RegExpNativeMacroAssembler.cpp	2026-12-04 15:15:39.381723235 -0500
+@@ -1663,7 +1663,7 @@
+ bool SMRegExpMacroAssembler::CanReadUnaligned() const {
+ #if defined(JS_CODEGEN_ARM)
+   return !js::jit::ARMFlags::HasAlignmentFault();
+-#elif defined(JS_CODEGEN_MIPS64)
++#elif defined(JS_CODEGEN_MIPS64) || defined(JS_CODEGEN_RISCV64)
+   return false;
+ #else
+   return true;

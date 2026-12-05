@@ -1,0 +1,43 @@
+Webscape Netfarer for Beacon / Haiku riscv64: notices
+=====================================================
+
+Based on Mozilla Firefox; not affiliated with or endorsed by Mozilla.
+Not affiliated with Netscape. Firefox and the Firefox logo are trademarks of
+the Mozilla Foundation and are not used here. All Netfarer artwork is
+AI-generated with Grok (xAI); see art/brand_v1/CREDITS-LICENSE.md in the
+source repository.
+
+Source repository: https://github.com/spacemonkeyboom/Webscape-Netfarer
+
+1. Firefox (netfarer/): Mozilla Public License 2.0 (legal/MPL-2.0.txt), plus
+   the third-party licences listed in about:license.
+   Source: https://ftp.mozilla.org/pub/firefox/releases/160.0.1/source/firefox-160.0.1.source.tar.xz
+   (sha256 7b9d95ddf24f7bbf5d0d05698bc02a66dac1eca438f80e093c5c76af7648b06d),
+   the HaikuPorts Firefox 160.0.1 patchsets (HaikuPorts commit
+   5354c053c4ea03578a7fd5b57a097b725baa7394, www-client/firefox), and our own
+   patches in source/firefox-patches/ (MPL 2.0, the licence of the files they
+   change). Patch order and build notes: firefox/PATCHES.md and
+   firefox/PROVENANCE.md in the repository.
+
+2. FFmpeg libavcodec (lib/libavcodec.so.58): GNU LGPL version 3
+   (legal/COPYING.LGPLv3, which refers to legal/COPYING.GPLv3). FFmpeg 4.3,
+   built with --enable-version3, plus the Beacon h264_wave511 decoder.
+   Corresponding source: https://ffmpeg.org/releases/ffmpeg-4.3.tar.xz
+   (sha256 1d0ad06484f44bcb97eba5e93c40bcb893890f9f64aeb43e46cd9bb4cbd6795d)
+   + source/ffmpeg/ffmpeg-4.3-wave511_v3.patch (patch -p1), built with
+   source/ffmpeg/build.sh. You may replace this library with your own build
+   of the same interface (soname libavcodec.so.58).
+
+3. Other libraries in lib/ (FFmpeg 4.3 libavformat/libavutil/libswresample/
+   libswscale, NSS/NSPR, cairo, pixman, fontconfig, freetype, harfbuzz,
+   libpng, libjpeg, libwebp, libvpx, sqlite, libevent, expat, libffi, bzip2,
+   zlib, libiconv, libintl, libglvnd/Mesa libGL, libmediahelpers): copied
+   unmodified from the Haiku/HaikuPorts riscv64 packages installed on the test
+   board. Each keeps its upstream licence. Sources: the HaikuPorts recipes,
+   https://github.com/haikuports/haikuports, and the upstream projects.
+
+4. Beacon's own files (launchers, mmapfix.c, prefs file, retro interface,
+   release scripts, artwork): MIT (legal/LICENSE-MIT.txt).
+
+5. Not included: the Wave511 firmware (chagall.bin). It is proprietary
+   (StarFive / Chips&Media) and is not redistributed in this release.

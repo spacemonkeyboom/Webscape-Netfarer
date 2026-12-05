@@ -1,0 +1,25 @@
+--- a/js/src/jit/riscv64/MacroAssembler-riscv64.cpp	2026-12-04 19:34:20.907610738 -0500
++++ b/js/src/jit/riscv64/MacroAssembler-riscv64.cpp	2026-12-04 19:34:25.911732243 -0500
+@@ -5457,8 +5457,20 @@
+     return false;
+   }
+ 
+-  // Otherwise use a short branch if requested.
+-  return jumpKind == ShortJump;
++  if (jumpKind != ShortJump) {
++    return false;
++  }
++
++  // If the newest use is out of short range, branchOffset() would append to
++  // the tail of the use chain, making every later use of |L| quadratic.
++  if (L->used()) {
++    int64_t earliestReachable = int64_t(currentOffset()) + 256 +
++                                ImmBranchMinBackwardOffset(bits);
++    if (int64_t(L->offset()) < earliestReachable) {
++      return false;
++    }
++  }
++  return true;
+ }
+ 
+ void MacroAssemblerRiscv64::Branch(Label* L, JumpKind jumpKind) {

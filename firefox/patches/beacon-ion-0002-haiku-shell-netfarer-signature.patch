@@ -1,0 +1,15 @@
+--- a/browser/components/shell/nsHaikuShellService.cpp	2026-11-26 13:57:24.239220718 -0500
++++ b/browser/components/shell/nsHaikuShellService.cpp	2026-12-04 15:26:57.577470797 -0500
+@@ -25,7 +25,11 @@
+ #include "nsShellService.h"
+ #include "nsString.h"
+ 
+-#define HAIKU_FIREFOX_SIGNATURE "application/x-vnd.firefox-launcher"
++// Netfarer: the launcher script we ship carries this signature (set by
++// make_release.sh, also used by Beacon's first-login script). The old native
++// "application/x-vnd.firefox-launcher" is not shipped, so "make default
++// browser" pointed http/https/text/html at an app nobody has.
++#define HAIKU_FIREFOX_SIGNATURE "application/x-vnd.Beacon-Netfarer"
+ 
+ NS_IMPL_ISUPPORTS_INHERITED(nsHaikuShellService, nsShellService,
+                             nsIShellService)

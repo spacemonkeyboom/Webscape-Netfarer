@@ -1,0 +1,9 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# Webscape Netfarer, retro interface (same as: Netfarer --retro).
+self=$0
+while [ -L "$self" ]; do
+	l=$(readlink "$self")
+	case $l in /*) self=$l ;; *) self=$(dirname "$self")/$l ;; esac
+done
+exec "$(cd "$(dirname "$self")" && pwd)/Netfarer" --retro "$@"
