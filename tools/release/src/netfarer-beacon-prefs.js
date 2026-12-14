@@ -27,3 +27,27 @@ pref("browser.cache.disk.enable", false);
 // Beacon sets Netfarer as the default browser itself (first-login script), so
 // do not ask on every start.
 pref("browser.shell.checkDefaultBrowser", false);
+
+// WebGL contexts as OpenGL ES through EGL (with MOZ_WEBGL_FORCE_EGL from
+// netfarer.env). Read once at startup. With an older Mesa that has no ES
+// configs, Firefox falls back to desktop GL as before.
+pref("gfx.egl.prefer-gles.enabled", true);
+
+// Netfarer 0.2-7: lighter first launch. A new profile used to spend minutes
+// of CPU and SD-card writes on background work before pages could load:
+// experiment/study downloads, ML and AI features, search telemetry
+// categorization, Quick Suggest data, scheduled backups and system add-on
+// updates. New-tab feeds, Suggest, onboarding and AI are switched off in
+// distribution/policies.json (unlocked). Security data (OneCRL, CRLite,
+// intermediate certificates) stays on.
+pref("app.normandy.enabled", false);
+pref("app.shield.optoutstudies.enabled", false);
+pref("nimbus.rollouts.enabled", false);
+pref("browser.ml.enable", false);
+pref("browser.ml.chat.enabled", false);
+pref("browser.search.serpEventTelemetryCategorization.enabled", false);
+pref("browser.urlbar.quicksuggest.enabled", false);
+pref("browser.backup.scheduled.enabled", false);
+pref("extensions.systemAddon.update.enabled", false);
+pref("extensions.getAddons.cache.enabled", false);
+pref("datareporting.usage.uploadEnabled", false);

@@ -1,0 +1,1545 @@
+diff -ruN ffmpeg-wave511_v3/src/ffmpeg-4.3/configure ffmpeg-wave511_v4/src/ffmpeg-4.3/configure
+--- ffmpeg-wave511_v3/src/ffmpeg-4.3/configure	2026-12-03 23:42:47.924534818 -0500
++++ ffmpeg-wave511_v4/src/ffmpeg-4.3/configure	2026-12-09 22:05:28.886313652 -0500
+@@ -1841,6 +1841,7 @@
+     videotoolbox
+     v4l2_m2m
+     wave511
++    linlon
+     xvmc
+ "
+ 
+@@ -3064,6 +3065,8 @@
+ h264_v4l2m2m_decoder_select="h264_mp4toannexb_bsf"
+ h264_wave511_decoder_deps="wave511"
+ h264_wave511_decoder_select="h264_mp4toannexb_bsf h264_decoder"
++h264_linlon_decoder_deps="linlon"
++h264_linlon_decoder_select="h264_mp4toannexb_bsf h264_decoder"
+ h264_v4l2m2m_encoder_deps="v4l2_m2m h264_v4l2_m2m"
+ hevc_amf_encoder_deps="amf"
+ hevc_cuvid_decoder_deps="cuvid"
+@@ -6559,6 +6562,9 @@
+     check_cc vp9_v4l2_m2m linux/videodev2.h "int i = V4L2_PIX_FMT_VP9;"
+ fi
+ 
++if enabled linlon; then
++    test "$target_os" = haiku && check_cc linlon Drivers.h "int i = B_DEVICE_OP_CODES_END;" || disable linlon
++fi
+ if enabled wave511; then
+     test "$target_os" = haiku && check_cc wave511 Drivers.h "int i = B_DEVICE_OP_CODES_END;" || disable wave511
+ fi
+diff -ruN ffmpeg-wave511_v3/src/ffmpeg-4.3/libavcodec/allcodecs.c ffmpeg-wave511_v4/src/ffmpeg-4.3/libavcodec/allcodecs.c
+--- ffmpeg-wave511_v3/src/ffmpeg-4.3/libavcodec/allcodecs.c	2026-12-03 23:42:47.904534365 -0500
++++ ffmpeg-wave511_v4/src/ffmpeg-4.3/libavcodec/allcodecs.c	2026-12-09 22:05:28.878313443 -0500
+@@ -138,6 +138,7 @@
+ extern AVCodec ff_h263p_decoder;
+ extern AVCodec ff_h263_v4l2m2m_decoder;
+ extern AVCodec ff_h264_wave511_decoder;
++extern AVCodec ff_h264_linlon_decoder;
+ extern AVCodec ff_h264_decoder;
+ extern AVCodec ff_h264_crystalhd_decoder;
+ extern AVCodec ff_h264_v4l2m2m_decoder;
+diff -ruN ffmpeg-wave511_v3/src/ffmpeg-4.3/libavcodec/linlondec.c ffmpeg-wave511_v4/src/ffmpeg-4.3/libavcodec/linlondec.c
+--- ffmpeg-wave511_v3/src/ffmpeg-4.3/libavcodec/linlondec.c	1969-12-31 19:00:00.000000000 -0500
++++ ffmpeg-wave511_v4/src/ffmpeg-4.3/libavcodec/linlondec.c	2026-12-09 22:05:28.866313127 -0500
+@@ -0,0 +1,1129 @@
++/*
++ * H.264, HEVC and VP9 decoding on the SpacemiT K1 Arm China Linlon
++ * v52_v76 VPU through the Beacon (Haiku) kernel driver /dev/video/linlon/1,
++ * with an in-process fallback to the software decoders.
++ *
++ * Copyright (c) 2026 The Beacon Project
++ *
++ * This file is part of FFmpeg.
++ *
++ * FFmpeg is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * FFmpeg is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with FFmpeg; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
++ *
++ * Written from the FFmpeg 4.3 decoder API, Beacon's wave511dec.c (same
++ * structure and failover policy) and the Beacon driver header
++ * linlon_ioctl.h (MIT, streaming ioctls version 2, which keep the
++ * semantics of wave511_ioctl.h version 7). No vendor (Arm China /
++ * SpacemiT) code and no Linux driver code is used here; the firmware
++ * protocol lives in the Beacon kernel driver.
++ *
++ * How it is picked:
++ *  - H.264 and HEVC: h264_wave511 / hevc_wave511 come first in
++ *    allcodecs.c (Firefox and the Media Kit take the first decoder of a
++ *    codec id). On a board without a Wave511 node (the K1) their software
++ *    fallback opens h264_linlon / hevc_linlon instead of h264 / hevc when
++ *    /dev/video/linlon/1 exists (w511_sw_codec()). On the JH7110 nothing
++ *    changes: the Wave511 node exists and there is no linlon node.
++ *  - VP9: vp9_linlon is listed before the software vp9 decoder. Without
++ *    the linlon node (JH7110, other boards) it opens the software vp9
++ *    decoder in-process at once and passes the caller's get_buffer2 on,
++ *    so pictures still go straight into the caller's buffers.
++ * Like h264_wave511 these entries are not AV_CODEC_CAP_HARDWARE (Firefox
++ * skips such decoders).
++ *
++ * Output is AV_PIX_FMT_YUV420P from ff_get_buffer(): the driver copies the
++ * cropped picture straight into the frame's planes
++ * (LINLON_STREAM_GET_FRAME_PLANES). A caller whose get_buffer2 hands out
++ * video-overlay buffers (video_overlay_ioctl.h, I420) gets the picture
++ * written straight into the overlay: one copy from the VPU frame.
++ *
++ * Sequence changes (adaptive streaming) start a new hardware stream on the
++ * same descriptor and replay the packets since the last keyframe.
++ *
++ * Failure policy: any hardware error (a refused ioctl, a picture the
++ * firmware flags as broken, a stall, a failed re-open, an early end)
++ * switches this context to the software decoder; software replays the
++ * packets since the last keyframe and drops pictures already shown.
++ *
++ * Environment (Firefox cannot pass AVOptions): BEACON_LINLON=0 forces
++ * software; BEACON_LINLON=/path selects the device node.
++ */
++
++#include <errno.h>
++#include <fcntl.h>
++#include <stdlib.h>
++#include <string.h>
++#include <unistd.h>
++
++#include "libavutil/avstring.h"
++#include "libavutil/common.h"
++#include "libavutil/cpu.h"
++#include "libavutil/imgutils.h"
++#include "libavutil/internal.h"
++#include "libavutil/opt.h"
++#include "libavutil/time.h"
++
++#include "avcodec.h"
++#include "bsf.h"
++#include "decode.h"
++#include "internal.h"
++
++/* The Beacon driver contract, verbatim copy of
++ * src/add-ons/kernel/drivers/video/linlon_k1/linlon_ioctl.h (MIT). */
++#include "linlon_ioctl.h"
++
++#define LL_TAG_SLOTS            256     /* tags alive: slots + DPB + queue */
++#define LL_WAIT_US              20000   /* DECODE wait when we must block */
++#define LL_STALL_US             3000000 /* no progress this long = hw error */
++#define LL_MAX_W                4096
++#define LL_MAX_H                2304
++#define LL_REPLAY_MAX_PKTS      600
++#define LL_REPLAY_MAX_BYTES     (16 * 1024 * 1024)
++#define LL_PENDING_MAX          16
++#define LL_REOPEN_MAX           64      /* sequence changes on the hardware */
++
++/* Internal: "a hardware call failed, fail over"; never returned. */
++#define LL_HWERR                FFERRTAG('L','L','N','E')
++
++typedef struct LLTs {
++    int64_t tag;
++    int64_t pts, dts, duration, pos;
++    int     key;
++} LLTs;
++
++typedef struct LLContext {
++    const AVClass *class;
++
++    /* options */
++    char *device;
++    int   force_sw;
++    int   sw_direct;
++    int   queue_frames;
++    int   ring_kib;
++    int   err_failover;
++    int   frame_flags;      /* LINLON_FEED_END_OF_FRAME on every packet */
++    int   hw_active;        /* read-only */
++    int64_t hw_frames;      /* read-only */
++
++    /* hardware state */
++    int      fd;
++    AVPacket pkt;
++    int      have_pkt;
++    int      pkt_off;
++    int      need_headers;
++    int      draining;
++    int      eos_fed;
++    int      hw_end;
++    int      seq_changed;
++    int      input_full;    /* last FEED found no free slot */
++    int      hw_ready;      /* frames_ready from the last DECODE */
++    struct linlon_stream_open open_req;  /* for re-opening at a change */
++    int      reopens;
++    int      refeed_pos;    /* >= 0: feeding s->replay[refeed_pos..] */
++    int      pkt_is_replay; /* s->pkt is a reference into s->replay */
++    int64_t  tag_base;      /* next_tag at the last (re)open */
++    int64_t  pics;          /* pictures out of the VPU since then */
++    int64_t  stall_start;
++    int64_t  next_tag;
++    LLTs     ts[LL_TAG_SLOTS];
++    int64_t  last_out_pts;
++
++    AVPacket *replay;
++    int       replay_count;
++    size_t    replay_bytes;
++    int       replay_overflow;
++
++    /* software state */
++    AVCodecContext *sw;
++    int             sw_eos_sent;
++    int             sw_open_error;
++    int             skip_upto_pts_valid;
++    int64_t         skip_upto_pts;
++    AVFrame        *pending[LL_PENDING_MAX];
++    int             pending_head, pending_count;
++} LLContext;
++
++/* ------------------------------------------------------------------ */
++/* helpers                                                             */
++
++static status_t ll_ioctl(int fd, uint32 op, void *arg, size_t len)
++{
++    if (ioctl(fd, op, arg, len) < 0)
++        return errno ? errno : B_ERROR;
++    return B_OK;
++}
++
++static uint32 ll_codec(enum AVCodecID id)
++{
++    switch (id) {
++    case AV_CODEC_ID_H264: return LINLON_CODEC_H264;
++    case AV_CODEC_ID_HEVC: return LINLON_CODEC_HEVC;
++    case AV_CODEC_ID_VP9:  return LINLON_CODEC_VP9;
++    default:               return 0;
++    }
++}
++
++static const char *ll_sw_name(enum AVCodecID id)
++{
++    switch (id) {
++    case AV_CODEC_ID_HEVC: return "hevc";
++    case AV_CODEC_ID_VP9:  return "vp9";
++    default:               return "h264";
++    }
++}
++
++static int ll_open_device(AVCodecContext *avctx, const char *path)
++{
++    LLContext *s = avctx->priv_data;
++    struct linlon_info info;
++    struct linlon_stream_open op;
++    uint32 codec = ll_codec(avctx->codec_id);
++    status_t st;
++    int fd;
++
++    fd = open(path, O_RDWR | O_CLOEXEC);
++    if (fd < 0) {
++        av_log(avctx, AV_LOG_VERBOSE, "%s: open failed (%s)\n", path,
++               strerror(errno));
++        return AVERROR(ENODEV);
++    }
++
++    memset(&info, 0, sizeof(info));
++    st = ll_ioctl(fd, LINLON_GET_INFO, &info, sizeof(info));
++    if (st != B_OK || info.version < 2 || info.min_version > LINLON_IOCTL_VERSION ||
++        !(info.features & LINLON_FEATURE_DECODE) ||
++        !(info.features & LINLON_FEATURE_FRAME_PLANES) ||
++        !(info.codecs_decode & (1u << codec))) {
++        av_log(avctx, AV_LOG_VERBOSE, "%s: no %s decode (ioctl v%u min %u, "
++               "features 0x%x, codecs 0x%x, %s)\n", path,
++               avcodec_get_name(avctx->codec_id), info.version, info.min_version,
++               info.features, info.codecs_decode, strerror(st));
++        close(fd);
++        return AVERROR(ENOSYS);
++    }
++
++    memset(&op, 0, sizeof(op));
++    op.version      = LINLON_IOCTL_VERSION;
++    op.codec        = codec;
++    op.queue_frames = s->queue_frames;
++    op.ring_kib     = s->ring_kib;
++    st = ll_ioctl(fd, LINLON_STREAM_OPEN, &op, sizeof(op));
++    if (st != B_OK) {
++        av_log(avctx, AV_LOG_VERBOSE, "%s: STREAM_OPEN refused (%s)\n",
++               path, strerror(st));
++        close(fd);
++        return st == B_BUSY ? AVERROR(EBUSY) : AVERROR(ENODEV);
++    }
++
++    s->open_req = op;
++    av_log(avctx, AV_LOG_INFO, "Linlon: hardware %s decode on %s (id 0x%08x, "
++           "features 0x%x)\n", avcodec_get_name(avctx->codec_id), path,
++           info.hw_id_raw, info.features);
++    s->fd = fd;
++    s->hw_active = 1;
++    s->need_headers = 1;
++    s->hw_ready = 0;
++    return 0;
++}
++
++static void ll_log_stats(AVCodecContext *avctx)
++{
++    LLContext *s = avctx->priv_data;
++    struct linlon_stream_info info;
++
++    if (s->fd < 0)
++        return;
++    memset(&info, 0, sizeof(info));
++    if (ll_ioctl(s->fd, LINLON_STREAM_INFO, &info, sizeof(info)) != B_OK)
++        return;
++    av_log(avctx, AV_LOG_VERBOSE,
++           "Linlon: %ux%u, %u decoded, %u fetched, %u dropped, %u errors, "
++           "copy %"PRId64" us (cache %"PRId64" us), last error %d\n",
++           info.display_width, info.display_height, info.frames_decoded,
++           info.frames_fetched, info.frames_dropped, info.frame_errors,
++           (int64_t)info.copy_usecs, (int64_t)info.flush_usecs,
++           (int)info.last_error);
++}
++
++/* close() ends the stream and frees its memory in the driver. */
++static void ll_close_device(AVCodecContext *avctx)
++{
++    LLContext *s = avctx->priv_data;
++
++    if (s->fd >= 0) {
++        ll_log_stats(avctx);
++        close(s->fd);
++        s->fd = -1;
++    }
++    s->hw_active = 0;
++}
++
++static void ll_ts_put(LLContext *s, int64_t tag, const AVPacket *pkt)
++{
++    LLTs *t = &s->ts[tag % LL_TAG_SLOTS];
++    t->tag      = tag;
++    t->pts      = pkt->pts;
++    t->dts      = pkt->dts;
++    t->duration = pkt->duration;
++    t->pos      = pkt->pos;
++    t->key      = !!(pkt->flags & AV_PKT_FLAG_KEY);
++}
++
++static const LLTs *ll_ts_get(LLContext *s, int64_t tag)
++{
++    const LLTs *t;
++    if (tag <= 0)
++        return NULL;
++    t = &s->ts[tag % LL_TAG_SLOTS];
++    return t->tag == tag ? t : NULL;
++}
++
++static void ll_replay_clear(LLContext *s)
++{
++    for (int i = 0; i < s->replay_count; i++)
++        av_packet_unref(&s->replay[i]);
++    s->replay_count    = 0;
++    s->replay_bytes    = 0;
++    s->replay_overflow = 0;
++}
++
++static void ll_replay_add(LLContext *s, const AVPacket *pkt)
++{
++    if (pkt->flags & AV_PKT_FLAG_KEY)
++        ll_replay_clear(s);
++    if (s->replay_overflow)
++        return;
++    if (s->replay_count >= LL_REPLAY_MAX_PKTS ||
++        s->replay_bytes + pkt->size > LL_REPLAY_MAX_BYTES ||
++        av_packet_ref(&s->replay[s->replay_count], pkt) < 0) {
++        ll_replay_clear(s);
++        s->replay_overflow = 1;   /* software restarts at the next keyframe */
++        return;
++    }
++    s->replay_count++;
++    s->replay_bytes += pkt->size;
++}
++
++static void ll_pending_clear(LLContext *s)
++{
++    while (s->pending_count) {
++        av_frame_free(&s->pending[s->pending_head]);
++        s->pending_head = (s->pending_head + 1) % LL_PENDING_MAX;
++        s->pending_count--;
++    }
++    s->pending_head = 0;
++}
++
++static int ll_already_shown(LLContext *s, const AVFrame *f)
++{
++    if (!s->skip_upto_pts_valid)
++        return 0;
++    if (f->pts != AV_NOPTS_VALUE && f->pts <= s->skip_upto_pts)
++        return 1;
++    s->skip_upto_pts_valid = 0;
++    return 0;
++}
++
++/* ------------------------------------------------------------------ */
++/* software path                                                       */
++
++static const AVCodec *ll_sw_codec(enum AVCodecID id)
++{
++    const char *name = ll_sw_name(id);
++    const AVCodec *c;
++    void *it = NULL;
++    while ((c = av_codec_iterate(&it))) {
++        if (c->id == id && av_codec_is_decoder(c) && !strcmp(c->name, name))
++            return c;
++    }
++    return NULL;
++}
++
++static int ll_sw_open(AVCodecContext *avctx)
++{
++    LLContext *s = avctx->priv_data;
++    const AVCodec *codec = ll_sw_codec(avctx->codec_id);
++    const AVCodecParameters *par = avctx->internal->bsf ?
++                                   avctx->internal->bsf->par_out : NULL;
++    const uint8_t *extradata = par ? par->extradata : avctx->extradata;
++    int extradata_size = par ? par->extradata_size : avctx->extradata_size;
++    AVCodecContext *sw;
++    int ret;
++
++    if (!codec) {
++        av_log(avctx, AV_LOG_ERROR, "software %s decoder not built\n",
++               ll_sw_name(avctx->codec_id));
++        return AVERROR_DECODER_NOT_FOUND;
++    }
++    sw = avcodec_alloc_context3(codec);
++    if (!sw)
++        return AVERROR(ENOMEM);
++
++    /* H.264/HEVC packets after the bsf are Annex-B, so the inner decoder
++     * gets the bsf's Annex-B extradata, not the avcC/hvcC. */
++    if (extradata && extradata_size > 0) {
++        sw->extradata = av_mallocz(extradata_size + AV_INPUT_BUFFER_PADDING_SIZE);
++        if (!sw->extradata) {
++            avcodec_free_context(&sw);
++            return AVERROR(ENOMEM);
++        }
++        memcpy(sw->extradata, extradata, extradata_size);
++        sw->extradata_size = extradata_size;
++    }
++
++    sw->width           = avctx->width;
++    sw->height          = avctx->height;
++    sw->profile         = avctx->profile;
++    sw->flags           = avctx->flags;
++    sw->flags2          = avctx->flags2;
++    sw->pkt_timebase    = avctx->pkt_timebase;
++    sw->max_pixels      = avctx->max_pixels;
++    sw->err_recognition = avctx->err_recognition;
++    sw->thread_type     = avctx->thread_type;
++    sw->thread_count    = avctx->thread_count > 0 ? avctx->thread_count
++                                                   : FFMIN(av_cpu_count(), 4);
++    if (s->sw_direct && avctx->get_buffer2 &&
++        avctx->get_buffer2 != avcodec_default_get_buffer2) {
++        /* Same trick as wave511dec.c: Firefox's get_buffer2 reads only the
++         * context it is given and casts ->opaque back to its decoder. */
++        sw->get_buffer2 = avctx->get_buffer2;
++        sw->opaque      = avctx->opaque;
++        sw->thread_safe_callbacks = avctx->thread_safe_callbacks;
++    }
++    sw->get_format = avctx->get_format;
++
++    ret = avcodec_open2(sw, codec, NULL);
++    if (ret < 0) {
++        avcodec_free_context(&sw);
++        return ret;
++    }
++    s->sw = sw;
++    s->sw_eos_sent = 0;
++    av_log(avctx, AV_LOG_VERBOSE, "Linlon: software %s (%d threads)\n",
++           codec->name, sw->thread_count);
++    return 0;
++}
++
++static void ll_copy_sw_props(AVCodecContext *avctx, const AVCodecContext *sw)
++{
++    avctx->pix_fmt              = sw->pix_fmt;
++    avctx->width                = sw->width;
++    avctx->height               = sw->height;
++    avctx->coded_width          = sw->coded_width;
++    avctx->coded_height         = sw->coded_height;
++    avctx->sample_aspect_ratio  = sw->sample_aspect_ratio;
++    avctx->color_range          = sw->color_range;
++    avctx->color_primaries      = sw->color_primaries;
++    avctx->color_trc            = sw->color_trc;
++    avctx->colorspace           = sw->colorspace;
++    avctx->chroma_sample_location = sw->chroma_sample_location;
++    avctx->profile              = sw->profile;
++    avctx->level                = sw->level;
++    avctx->has_b_frames         = sw->has_b_frames;
++}
++
++static void ll_sw_stash(AVCodecContext *avctx, AVFrame *tmp)
++{
++    LLContext *s = avctx->priv_data;
++
++    while (avcodec_receive_frame(s->sw, tmp) == 0) {
++        AVFrame *f;
++        if (ll_already_shown(s, tmp) || s->pending_count >= LL_PENDING_MAX ||
++            !(f = av_frame_alloc())) {
++            av_frame_unref(tmp);
++            continue;
++        }
++        av_frame_move_ref(f, tmp);
++        s->pending[(s->pending_head + s->pending_count) % LL_PENDING_MAX] = f;
++        s->pending_count++;
++    }
++}
++
++static int ll_sw_send(AVCodecContext *avctx, const AVPacket *pkt, AVFrame *tmp)
++{
++    LLContext *s = avctx->priv_data;
++    int ret = AVERROR(EAGAIN);
++
++    for (int i = 0; i < 64 && ret == AVERROR(EAGAIN); i++) {
++        ret = avcodec_send_packet(s->sw, pkt);
++        if (ret == AVERROR(EAGAIN))
++            ll_sw_stash(avctx, tmp);
++    }
++    return ret;
++}
++
++/* AV_CODEC_CAP_DR1: decode.c asserts every returned frame carries a
++ * FrameDecodeData; the inner receive_frame already freed its own. */
++static int ll_sw_out(AVFrame *frame)
++{
++    int ret = ff_attach_decode_data(frame);
++    if (ret < 0)
++        av_frame_unref(frame);
++    return ret;
++}
++
++static int ll_sw_receive(AVCodecContext *avctx, AVFrame *frame)
++{
++    LLContext *s = avctx->priv_data;
++    AVPacket pkt = { 0 };
++    int ret;
++
++    for (;;) {
++        if (s->pending_count) {
++            AVFrame *f = s->pending[s->pending_head];
++            s->pending[s->pending_head] = NULL;
++            s->pending_head = (s->pending_head + 1) % LL_PENDING_MAX;
++            s->pending_count--;
++            av_frame_move_ref(frame, f);
++            av_frame_free(&f);
++            ll_copy_sw_props(avctx, s->sw);
++            return ll_sw_out(frame);
++        }
++
++        ret = avcodec_receive_frame(s->sw, frame);
++        if (ret == 0) {
++            if (ll_already_shown(s, frame)) {
++                av_frame_unref(frame);
++                continue;
++            }
++            ll_copy_sw_props(avctx, s->sw);
++            return ll_sw_out(frame);
++        }
++        if (ret != AVERROR(EAGAIN))
++            return ret;
++
++        ret = ff_decode_get_packet(avctx, &pkt);
++        if (ret == AVERROR_EOF) {
++            if (s->sw_eos_sent)
++                return AVERROR_EOF;
++            s->sw_eos_sent = 1;
++            ret = avcodec_send_packet(s->sw, NULL);
++            if (ret < 0 && ret != AVERROR_EOF)
++                return ret;
++            continue;
++        }
++        if (ret < 0)
++            return ret;
++
++        ret = avcodec_send_packet(s->sw, &pkt);
++        av_packet_unref(&pkt);
++        if (ret < 0 && ret != AVERROR(EAGAIN))
++            return ret;
++    }
++}
++
++static int ll_failover(AVCodecContext *avctx, const char *why)
++{
++    LLContext *s = avctx->priv_data;
++    AVFrame *tmp;
++    int ret;
++
++    av_log(avctx, AV_LOG_WARNING, "Linlon: %s; switching to software\n", why);
++    ll_close_device(avctx);
++
++    ret = ll_sw_open(avctx);
++    if (ret < 0) {
++        s->sw_open_error = ret;
++        return ret;
++    }
++
++    if (s->last_out_pts != AV_NOPTS_VALUE) {
++        s->skip_upto_pts_valid = 1;
++        s->skip_upto_pts = s->last_out_pts;
++    }
++
++    tmp = av_frame_alloc();
++    if (!tmp)
++        return AVERROR(ENOMEM);
++    for (int i = 0; i < s->replay_count; i++)
++        ll_sw_send(avctx, &s->replay[i], tmp);
++    ll_replay_clear(s);
++    s->refeed_pos = -1;
++    if (s->have_pkt && s->pkt_is_replay) {
++        /* already sent above as part of the replay list */
++        av_packet_unref(&s->pkt);
++        s->have_pkt = 0;
++        s->pkt_is_replay = 0;
++    }
++    if (s->have_pkt) {
++        ll_sw_send(avctx, &s->pkt, tmp);
++        av_packet_unref(&s->pkt);
++        s->have_pkt = 0;
++    }
++    if (s->draining && !s->sw_eos_sent) {
++        s->sw_eos_sent = 1;
++        ll_sw_send(avctx, NULL, tmp);
++    }
++    av_frame_free(&tmp);
++    return 0;
++}
++
++static int ll_failover_receive(AVCodecContext *avctx, AVFrame *frame,
++                               const char *why)
++{
++    int ret = ll_failover(avctx, why);
++    if (ret < 0)
++        return ret;
++    return ll_sw_receive(avctx, frame);
++}
++
++/* ------------------------------------------------------------------ */
++/* hardware path                                                       */
++
++/* Feed bytes into one input slot; returns bytes accepted or LL_HWERR. */
++static int ll_hw_feed(AVCodecContext *avctx, const uint8_t *data, int size,
++                      uint32 flags, int64_t pts, const char **why)
++{
++    LLContext *s = avctx->priv_data;
++    struct linlon_stream_feed f;
++    status_t st;
++
++    memset(&f, 0, sizeof(f));
++    f.data  = data;
++    f.size  = size;
++    f.flags = flags;
++    f.pts   = pts;
++    st = ll_ioctl(s->fd, LINLON_STREAM_FEED, &f, sizeof(f));
++    if (st != B_OK) {
++        *why = "FEED failed";
++        av_log(avctx, AV_LOG_VERBOSE, "Linlon FEED: %s\n", strerror(st));
++        return LL_HWERR;
++    }
++    if (f.accepted > (uint32)size) {
++        *why = "FEED accepted more than offered";
++        return LL_HWERR;
++    }
++    return f.accepted;
++}
++
++/* Annex-B parameter sets from the bsf, before the first AU and after a
++ * FLUSH (H.264/HEVC only; VP9 carries everything in its frames). Fed as
++ * plain stream bytes, the way linlon_test feeds whole files. */
++static int ll_hw_feed_headers(AVCodecContext *avctx, const char **why)
++{
++    const AVCodecParameters *par = avctx->internal->bsf ?
++                                   avctx->internal->bsf->par_out : NULL;
++    const uint8_t *p;
++    int n, done = 0;
++
++    if (avctx->codec_id == AV_CODEC_ID_VP9 || !par || par->extradata_size < 4)
++        return 0;
++    p = par->extradata;
++    n = par->extradata_size;
++    if (!(p[0] == 0 && p[1] == 0 && (p[2] == 1 || (p[2] == 0 && p[3] == 1))))
++        return 0;   /* not Annex-B: the bsf puts them in front of keyframes */
++    while (done < n) {
++        int ret = ll_hw_feed(avctx, p + done, n - done, 0, 0, why);
++        if (ret == LL_HWERR)
++            return ret;
++        if (ret == 0) {
++            *why = "no free input slot for the parameter sets";
++            return LL_HWERR;
++        }
++        done += ret;
++    }
++    return 0;
++}
++
++static void ll_hw_frame_props(LLContext *s, AVFrame *frame, uint32 out_flags,
++                              int64_t pts, int w, int h)
++{
++    const LLTs *t = (out_flags & LINLON_FRAME_HAS_PTS) ? ll_ts_get(s, pts) : NULL;
++    if (t) {
++        frame->pts          = t->pts;
++        frame->pkt_dts      = t->dts;
++        frame->pkt_duration = t->duration;
++        frame->pkt_pos      = t->pos;
++        frame->key_frame    = t->key;
++        frame->pict_type    = t->key ? AV_PICTURE_TYPE_I : AV_PICTURE_TYPE_NONE;
++    } else {
++        frame->pts = frame->pkt_dts = AV_NOPTS_VALUE;
++        frame->key_frame = 0;
++        frame->pict_type = AV_PICTURE_TYPE_NONE;
++    }
++    /* FFmpeg 4.3 fills best_effort_timestamp only for .decode codecs; the
++     * Media Kit add-on paces by it (see wave511dec.c, 2026-12-06). */
++    frame->best_effort_timestamp = frame->pts != AV_NOPTS_VALUE ? frame->pts
++                                                                : frame->pkt_dts;
++    frame->width  = w;
++    frame->height = h;
++    if (frame->pts != AV_NOPTS_VALUE)
++        s->last_out_pts = frame->pts;
++    s->hw_frames++;
++}
++
++/* One picture straight into a frame from ff_get_buffer(): 0,
++ * AVERROR(EAGAIN) (none waiting), LL_HWERR, or an ff_get_buffer() error. */
++static int ll_hw_get_frame(AVCodecContext *avctx, AVFrame *frame, const char **why)
++{
++    LLContext *s = avctx->priv_data;
++    struct linlon_stream_frame_planes op;
++    status_t st = B_ERROR;
++    int ret;
++
++    if (s->hw_ready <= 0)
++        return AVERROR(EAGAIN);
++
++    if (avctx->width <= 0 || avctx->height <= 0) {
++        struct linlon_stream_info info;
++        memset(&info, 0, sizeof(info));
++        if (ll_ioctl(s->fd, LINLON_STREAM_INFO, &info, sizeof(info)) != B_OK ||
++            !info.display_width || !info.display_height ||
++            ff_set_dimensions(avctx, info.display_width, info.display_height) < 0) {
++            *why = "picture size unknown";
++            return LL_HWERR;
++        }
++    }
++    avctx->pix_fmt = AV_PIX_FMT_YUV420P;
++
++    for (int tries = 0; tries < 2; tries++) {
++        ret = ff_get_buffer(avctx, frame, 0);
++        if (ret < 0)
++            return ret;
++        memset(&op, 0, sizeof(op));
++        op.version    = LINLON_IOCTL_VERSION;
++        op.format     = LINLON_FMT_I420;
++        op.max_width  = frame->width;
++        op.max_height = frame->height;
++        for (int i = 0; i < 3; i++) {
++            if (!frame->data[i] || frame->linesize[i] <= 0) {
++                av_frame_unref(frame);
++                *why = "frame without planes";
++                return LL_HWERR;
++            }
++            op.plane[i]  = frame->data[i];
++            op.stride[i] = frame->linesize[i];
++        }
++        st = ll_ioctl(s->fd, LINLON_STREAM_GET_FRAME_PLANES, &op, sizeof(op));
++        if (st != B_BUFFER_OVERFLOW)
++            break;
++        /* Larger than the frame: the driver kept the picture; resize. */
++        av_frame_unref(frame);
++        if (tries || !op.width || !op.height ||
++            op.width > LL_MAX_W || op.height > LL_MAX_H ||
++            ff_set_dimensions(avctx, op.width, op.height) < 0) {
++            *why = "GET_FRAME_PLANES size out of range";
++            return LL_HWERR;
++        }
++    }
++    if (st == B_WOULD_BLOCK) {
++        av_frame_unref(frame);
++        s->hw_ready = 0;
++        return AVERROR(EAGAIN);
++    }
++    if (st != B_OK) {
++        av_frame_unref(frame);
++        av_log(avctx, AV_LOG_VERBOSE, "Linlon GET_FRAME_PLANES: %s\n",
++               strerror(st));
++        *why = "GET_FRAME_PLANES failed";
++        return LL_HWERR;
++    }
++    s->hw_ready--;
++    s->pics++;
++    if ((op.out_flags & LINLON_FRAME_ERROR) && s->err_failover) {
++        av_frame_unref(frame);
++        *why = "picture with a decode error";
++        return LL_HWERR;
++    }
++    if ((int)op.width != avctx->width || (int)op.height != avctx->height) {
++        if (ff_set_dimensions(avctx, op.width, op.height) < 0) {
++            av_frame_unref(frame);
++            *why = "picture size refused";
++            return LL_HWERR;
++        }
++    }
++    ll_hw_frame_props(s, frame, op.out_flags, op.pts, op.width, op.height);
++    return 0;
++}
++
++/* A new sequence the frame buffers do not fit (adaptive streaming
++ * switches resolution often): start a new stream on the same descriptor
++ * and feed it the packets since the last keyframe again; pictures shown
++ * already are dropped by PTS. Returns < 0 when software has to take over. */
++static int ll_hw_reopen(AVCodecContext *avctx)
++{
++    LLContext *s = avctx->priv_data;
++    status_t st;
++
++    if (s->replay_overflow || s->reopens >= LL_REOPEN_MAX || s->fd < 0)
++        return AVERROR(ENOSYS);
++    if (s->have_pkt) {
++        /* not fully fed yet: goes in after the replayed ones */
++        if (!s->pkt_is_replay)
++            ll_replay_add(s, &s->pkt);
++        av_packet_unref(&s->pkt);
++        s->have_pkt = 0;
++        s->pkt_is_replay = 0;
++        if (s->replay_overflow)
++            return AVERROR(ENOSYS);
++    }
++    st = ll_ioctl(s->fd, LINLON_STREAM_OPEN, &s->open_req, sizeof(s->open_req));
++    if (st != B_OK) {
++        av_log(avctx, AV_LOG_VERBOSE, "Linlon: re-open refused (%s)\n",
++               strerror(st));
++        return AVERROR(ENODEV);
++    }
++    s->reopens++;
++    av_log(avctx, AV_LOG_VERBOSE, "Linlon: sequence changed, new hardware "
++           "stream, %d packets fed again\n", s->replay_count);
++    if (s->last_out_pts != AV_NOPTS_VALUE) {
++        s->skip_upto_pts_valid = 1;
++        s->skip_upto_pts = s->last_out_pts;
++    }
++    s->seq_changed  = 0;
++    s->hw_end       = 0;
++    s->eos_fed      = 0;
++    s->hw_ready     = 0;
++    s->input_full   = 0;
++    s->stall_start  = 0;
++    s->need_headers = 1;
++    s->refeed_pos   = 0;
++    s->tag_base     = s->next_tag;
++    s->pics         = 0;
++    return 0;
++}
++
++static int ll_hw_receive(AVCodecContext *avctx, AVFrame *frame)
++{
++    LLContext *s = avctx->priv_data;
++    struct linlon_stream_decode d;
++    const char *why = "hardware error";
++    status_t st;
++    int ret;
++
++    for (;;) {
++        int progress = 0;
++
++        /* 1. a picture waiting? */
++        ret = ll_hw_get_frame(avctx, frame, &why);
++        if (ret == 0 && ll_already_shown(s, frame)) {
++            /* replayed after a sequence change: shown before */
++            av_frame_unref(frame);
++            continue;
++        }
++        if (ret == 0) {
++            s->stall_start = 0;
++            return 0;
++        }
++        if (ret == LL_HWERR)
++            return ll_failover_receive(avctx, frame, why);
++        if (ret != AVERROR(EAGAIN))
++            return ret;
++
++        /* 2. end or change of the stream: all its pictures are out */
++        if (s->seq_changed) {
++            if (ll_hw_reopen(avctx) < 0)
++                return ll_failover_receive(avctx, frame, "sequence changed");
++            continue;
++        }
++        if (s->hw_end && !s->eos_fed)
++            return ll_failover_receive(avctx, frame, "hardware ended early");
++        if (s->hw_end && (s->next_tag - s->tag_base) - s->pics >
++                         FFMAX(8, (s->next_tag - s->tag_base) / 4))
++            return ll_failover_receive(avctx, frame, "hardware lost pictures");
++        if (s->hw_end)
++            return AVERROR_EOF;
++
++        /* 3. pull the next packet. Nothing may stay in the bsf when we
++         * return EAGAIN (Firefox treats EAGAIN from send_packet as an
++         * error), so EAGAIN goes back only with no packet held. */
++        if (!s->have_pkt && s->refeed_pos >= 0) {
++            if (s->refeed_pos < s->replay_count &&
++                av_packet_ref(&s->pkt, &s->replay[s->refeed_pos]) == 0) {
++                s->refeed_pos++;
++                s->have_pkt = 1;
++                s->pkt_off = 0;
++                s->pkt_is_replay = 1;
++            } else {
++                s->refeed_pos = -1;
++            }
++        }
++        if (!s->have_pkt && !s->draining) {
++            ret = ff_decode_get_packet(avctx, &s->pkt);
++            if (ret == AVERROR_EOF) {
++                s->draining = 1;
++            } else if (ret == AVERROR(EAGAIN)) {
++                return ret;
++            } else if (ret < 0) {
++                return ret;
++            } else {
++                s->have_pkt = 1;
++                s->pkt_off  = 0;
++            }
++        }
++
++        /* 4. feed: one packet per FEED; the tag goes in as the PTS and
++         * comes back with the displayed picture */
++        if (s->need_headers) {
++            if (ll_hw_feed_headers(avctx, &why) == LL_HWERR)
++                return ll_failover_receive(avctx, frame, why);
++            s->need_headers = 0;
++        }
++        if (s->have_pkt) {
++            int64_t tag = s->next_tag + 1;
++            uint32 flags = LINLON_FEED_PTS |
++                           (s->frame_flags ? LINLON_FEED_END_OF_FRAME : 0);
++            ret = ll_hw_feed(avctx, s->pkt.data + s->pkt_off,
++                             s->pkt.size - s->pkt_off, flags, tag, &why);
++            if (ret == LL_HWERR)
++                return ll_failover_receive(avctx, frame, why);
++            s->input_full = ret == 0;
++            if (ret > 0)
++                progress = 1;
++            s->pkt_off += ret;
++            if (s->pkt_off >= s->pkt.size) {
++                s->next_tag = tag;
++                ll_ts_put(s, tag, &s->pkt);
++                if (!s->pkt_is_replay)
++                    ll_replay_add(s, &s->pkt);
++                av_packet_unref(&s->pkt);
++                s->have_pkt = 0;
++                s->pkt_is_replay = 0;
++            }
++        } else if (s->draining && !s->eos_fed && s->refeed_pos < 0) {
++            if (ll_hw_feed(avctx, NULL, 0, LINLON_FEED_EOS, 0, &why) == LL_HWERR)
++                return ll_failover_receive(avctx, frame, why);
++            s->eos_fed = 1;
++            progress = 1;
++        }
++
++        /* 5. look once while the caller can send more; wait while we hold
++         * a packet no slot takes, or at the end */
++        memset(&d, 0, sizeof(d));
++        d.timeout_us = (s->have_pkt || s->eos_fed) ? LL_WAIT_US : 0;
++        st = ll_ioctl(s->fd, LINLON_STREAM_DECODE, &d, sizeof(d));
++        if (st != B_OK) {
++            av_log(avctx, AV_LOG_VERBOSE, "Linlon DECODE: %s\n", strerror(st));
++            return ll_failover_receive(avctx, frame, "DECODE failed");
++        }
++        s->hw_ready = d.frames_ready;
++        if (d.pictures || d.frames_ready)
++            progress = 1;
++        if (d.status_flags & LINLON_SF_SEQ_CHANGED)
++            s->seq_changed = 1;
++        if (d.status_flags & LINLON_SF_END) {
++            s->hw_end = 1;
++            progress = 1;
++        }
++        if ((d.status_flags & LINLON_SF_NEED_DATA) && s->have_pkt)
++            progress = 1;   /* a slot came free: feed again */
++
++        if (progress) {
++            s->stall_start = 0;
++        } else {
++            int64_t now = av_gettime_relative();
++            if (!s->stall_start)
++                s->stall_start = now;
++            else if (now - s->stall_start > LL_STALL_US)
++                return ll_failover_receive(avctx, frame, "decoder stalled");
++        }
++    }
++}
++
++/* ------------------------------------------------------------------ */
++/* AVCodec callbacks                                                   */
++
++static int ll_receive_frame(AVCodecContext *avctx, AVFrame *frame)
++{
++    LLContext *s = avctx->priv_data;
++    if (s->sw)
++        return ll_sw_receive(avctx, frame);
++    if (s->fd < 0)
++        return s->sw_open_error ? s->sw_open_error : AVERROR_BUG;
++    return ll_hw_receive(avctx, frame);
++}
++
++/* The VPU path: 8-bit 4:2:0 progressive only (the driver refuses the rest
++ * at the sequence header too, and we would fail over then). */
++static int ll_profile_ok(AVCodecContext *avctx)
++{
++    if (avctx->pix_fmt != AV_PIX_FMT_NONE &&
++        avctx->pix_fmt != AV_PIX_FMT_YUV420P &&
++        avctx->pix_fmt != AV_PIX_FMT_YUVJ420P)
++        return 0;
++    if (avctx->profile == FF_PROFILE_UNKNOWN)
++        return 1;
++    switch (avctx->codec_id) {
++    case AV_CODEC_ID_H264:
++        return avctx->profile == FF_PROFILE_H264_BASELINE ||
++               avctx->profile == FF_PROFILE_H264_CONSTRAINED_BASELINE ||
++               avctx->profile == FF_PROFILE_H264_MAIN ||
++               avctx->profile == FF_PROFILE_H264_HIGH;
++    case AV_CODEC_ID_HEVC:
++        return avctx->profile == FF_PROFILE_HEVC_MAIN ||
++               avctx->profile == FF_PROFILE_HEVC_MAIN_STILL_PICTURE;
++    case AV_CODEC_ID_VP9:
++        return avctx->profile == FF_PROFILE_VP9_0;
++    default:
++        return 0;
++    }
++}
++
++static av_cold int ll_init(AVCodecContext *avctx)
++{
++    LLContext *s = avctx->priv_data;
++    const char *env = getenv("BEACON_LINLON");
++    const char *path = LINLON_DEVICE_PATH;
++    int ret;
++
++    s->fd = -1;
++    s->refeed_pos = -1;
++    s->last_out_pts = AV_NOPTS_VALUE;
++    av_init_packet(&s->pkt);
++    s->pkt.data = NULL;
++    s->pkt.size = 0;
++    s->replay = av_mallocz_array(LL_REPLAY_MAX_PKTS, sizeof(*s->replay));
++    if (!s->replay)
++        return AVERROR(ENOMEM);
++    for (int i = 0; i < LL_REPLAY_MAX_PKTS; i++)
++        av_init_packet(&s->replay[i]);
++
++    if (env && !strcmp(env, "0"))
++        s->force_sw = 1;
++    else if (env && env[0] == '/')
++        path = env;
++    else if (s->device && strcmp(s->device, "auto"))
++        path = s->device;
++    if (!ll_profile_ok(avctx))
++        s->force_sw = 1;
++
++    /* No node (JH7110 and every other board): software at once, quietly. */
++    if (!s->force_sw && access(path, F_OK) == 0) {
++        ret = ll_open_device(avctx, path);
++        if (ret == 0) {
++            avctx->pix_fmt = AV_PIX_FMT_YUV420P;
++            return 0;
++        }
++        av_log(avctx, AV_LOG_INFO, "Linlon unavailable (%s)\n", av_err2str(ret));
++    }
++    return ll_sw_open(avctx);
++}
++
++static av_cold int ll_close(AVCodecContext *avctx)
++{
++    LLContext *s = avctx->priv_data;
++
++    ll_close_device(avctx);
++    av_packet_unref(&s->pkt);
++    if (s->replay) {
++        ll_replay_clear(s);
++        av_freep(&s->replay);
++    }
++    ll_pending_clear(s);
++    avcodec_free_context(&s->sw);
++    return 0;
++}
++
++static void ll_flush(AVCodecContext *avctx)
++{
++    LLContext *s = avctx->priv_data;
++
++    av_packet_unref(&s->pkt);
++    s->have_pkt = 0;
++    s->pkt_off = 0;
++    s->pkt_is_replay = 0;
++    s->refeed_pos = -1;
++    s->draining = 0;
++    s->eos_fed = 0;
++    s->hw_end = 0;
++    s->input_full = 0;
++    s->stall_start = 0;
++    s->skip_upto_pts_valid = 0;
++    s->last_out_pts = AV_NOPTS_VALUE;
++    ll_replay_clear(s);
++    ll_pending_clear(s);
++
++    if (s->sw) {
++        avcodec_flush_buffers(s->sw);
++        s->sw_eos_sent = 0;
++    } else if (s->fd >= 0) {
++        /* Seek: the driver drops queued input and pictures and restarts
++         * the firmware with the same frame buffers (board-tested
++         * 2026-12-09, linlon_test --seek-at). */
++        s->need_headers = 1;
++        s->hw_ready = 0;
++        s->tag_base = s->next_tag;
++        s->pics = 0;
++        if (s->seq_changed) {
++            /* the driver keeps reporting the change: a new stream */
++            if (ll_ioctl(s->fd, LINLON_STREAM_OPEN, &s->open_req,
++                         sizeof(s->open_req)) == B_OK)
++                s->seq_changed = 0;
++            else
++                ll_failover(avctx, "sequence changed (at flush)");
++        } else if (ll_ioctl(s->fd, LINLON_STREAM_FLUSH, NULL, 0) != B_OK)
++            ll_failover(avctx, "FLUSH failed");
++    }
++}
++
++#define OFFSET(x) offsetof(LLContext, x)
++#define VD AV_OPT_FLAG_VIDEO_PARAM | AV_OPT_FLAG_DECODING_PARAM
++#define RO AV_OPT_FLAG_VIDEO_PARAM | AV_OPT_FLAG_DECODING_PARAM | \
++           AV_OPT_FLAG_EXPORT | AV_OPT_FLAG_READONLY
++static const AVOption ll_options[] = {
++    { "device",       "Linlon node, or auto", OFFSET(device), AV_OPT_TYPE_STRING, { .str = "auto" }, 0, 0, VD },
++    { "force_sw",     "never use the hardware", OFFSET(force_sw), AV_OPT_TYPE_BOOL, { .i64 = 0 }, 0, 1, VD },
++    { "sw_direct",    "software fallback decodes into the caller's buffers",
++                      OFFSET(sw_direct), AV_OPT_TYPE_BOOL, { .i64 = 1 }, 0, 1, VD },
++    { "queue_frames", "decoded pictures the driver may hold, 0 = driver default (2)",
++                      OFFSET(queue_frames), AV_OPT_TYPE_INT, { .i64 = 4 }, 0, 8, VD },
++    { "ring_kib",     "input buffers in KiB (8 slots), 0 = driver default (4096)",
++                      OFFSET(ring_kib), AV_OPT_TYPE_INT, { .i64 = 0 }, 0, 32768, VD },
++    { "err_failover", "switch to software on a picture the VPU reports as broken",
++                      OFFSET(err_failover), AV_OPT_TYPE_BOOL, { .i64 = 1 }, 0, 1, VD },
++    { "frame_flags",  "mark every packet as one whole frame for the firmware",
++                      OFFSET(frame_flags), AV_OPT_TYPE_BOOL, { .i64 = 1 }, 0, 1, VD },
++    { "hw_active",    "1 while the hardware decodes (read-only)",
++                      OFFSET(hw_active), AV_OPT_TYPE_INT, { .i64 = 0 }, 0, 1, RO },
++    { "hw_frames",    "pictures the hardware produced (read-only)",
++                      OFFSET(hw_frames), AV_OPT_TYPE_INT64, { .i64 = 0 }, 0, INT64_MAX, RO },
++    { NULL }
++};
++
++#define LL_DECODER(NAME, LONG, ID, BSF)                                      \
++static const AVClass ll_##NAME##_class = {                                   \
++    .class_name = #NAME "_linlon",                                           \
++    .item_name  = av_default_item_name,                                      \
++    .option     = ll_options,                                                \
++    .version    = LIBAVUTIL_VERSION_INT,                                     \
++};                                                                           \
++AVCodec ff_##NAME##_linlon_decoder = {                                       \
++    .name           = #NAME "_linlon",                                       \
++    .long_name      = NULL_IF_CONFIG_SMALL(LONG " on Linlon (Beacon) with software fallback"), \
++    .type           = AVMEDIA_TYPE_VIDEO,                                    \
++    .id             = ID,                                                    \
++    .priv_data_size = sizeof(LLContext),                                     \
++    .priv_class     = &ll_##NAME##_class,                                    \
++    .init           = ll_init,                                               \
++    .close          = ll_close,                                              \
++    .receive_frame  = ll_receive_frame,                                      \
++    .flush          = ll_flush,                                              \
++    .bsfs           = BSF,                                                   \
++    .capabilities   = AV_CODEC_CAP_DELAY | AV_CODEC_CAP_DR1 |                \
++                      AV_CODEC_CAP_AVOID_PROBING | AV_CODEC_CAP_AUTO_THREADS, \
++    .caps_internal  = FF_CODEC_CAP_SETS_PKT_DTS | FF_CODEC_CAP_INIT_CLEANUP, \
++    .pix_fmts       = (const enum AVPixelFormat[]) { AV_PIX_FMT_YUV420P,     \
++                                                     AV_PIX_FMT_NONE },      \
++    .wrapper_name   = "linlon",                                              \
++};
++
++#if CONFIG_H264_LINLON_DECODER
++LL_DECODER(h264, "H.264", AV_CODEC_ID_H264, "h264_mp4toannexb")
++#endif
++#if CONFIG_HEVC_LINLON_DECODER
++LL_DECODER(hevc, "HEVC", AV_CODEC_ID_HEVC, "hevc_mp4toannexb")
++#endif
++#if CONFIG_VP9_LINLON_DECODER
++LL_DECODER(vp9, "VP9", AV_CODEC_ID_VP9, NULL)
++#endif
+diff -ruN ffmpeg-wave511_v3/src/ffmpeg-4.3/libavcodec/linlon_ioctl.h ffmpeg-wave511_v4/src/ffmpeg-4.3/libavcodec/linlon_ioctl.h
+--- ffmpeg-wave511_v3/src/ffmpeg-4.3/libavcodec/linlon_ioctl.h	1969-12-31 19:00:00.000000000 -0500
++++ ffmpeg-wave511_v4/src/ffmpeg-4.3/libavcodec/linlon_ioctl.h	2026-12-09 22:05:28.866313127 -0500
+@@ -0,0 +1,308 @@
++/*
++ * SPDX-License-Identifier: MIT
++ *
++ * Copyright 2026, The Beacon Project.
++ *
++ * ioctl contract of /dev/video/linlon/<n>, the SpacemiT K1 Arm China
++ * Linlon v52_v76 video codec (driver linlon_k1). This header is MIT so
++ * userland (FFmpeg *_linlon wrappers, the Media Kit add-on, linlon_test)
++ * is not bound by the driver's GPL-2.0. It contains no third-party code.
++ *
++ * Version 1 (c1, probe): LINLON_GET_INFO only. The hardware is brought up
++ * by the first open() and put back into reset by the last close().
++ *
++ * Version 2 (c3): streaming decode with the semantics of wave511_ioctl.h
++ * version 7 (STREAM_OPEN, FEED, DECODE, GET_FRAME[_PLANES], FLUSH, INFO),
++ * so one FFmpeg wrapper shape serves both decoders. Differences:
++ *  - the bitstream goes into `ring_kib` worth of firmware input buffers
++ *    (8 slots); one FEED fills at most one slot, so feed one access unit
++ *    per call and retry the rest (accepted < size) after DECODE;
++ *  - no DEC_PIC: the firmware decodes on its own, DECODE only waits;
++ *  - one stream on the whole device at a time (STREAM_OPEN on a second
++ *    descriptor returns B_BUSY); LINLON_STREAM_CLOSE (or close()) ends it.
++ * Version-1 GET_INFO callers keep working: the struct only grew at the end.
++ */
++#ifndef LINLON_K1_IOCTL_H
++#define LINLON_K1_IOCTL_H
++
++
++#include <Drivers.h>
++#include <SupportDefs.h>
++
++
++#define LINLON_DEVICE_PATH			"/dev/video/linlon/1"
++#define LINLON_IOCTL_VERSION		2
++#define LINLON_IOCTL_MIN_VERSION	1
++
++
++enum {
++	// buffer: linlon_info (any size up to sizeof; the driver fills what fits)
++	LINLON_GET_INFO = B_DEVICE_OP_CODES_END + 0x4c50,
++
++	// Version 2: streaming decode. Calls on one descriptor are serialised.
++	// buffer: linlon_stream_open. Loads <codec>dec.fwb, maps it, starts the
++	// firmware and waits (2 s) until it answered; tears down an earlier
++	// stream on this descriptor first.
++	LINLON_STREAM_OPEN,
++	// buffer: linlon_stream_feed. Copies bytes into one free input slot.
++	LINLON_STREAM_FEED,
++	// buffer: linlon_stream_decode. Waits for pictures, see the flags.
++	LINLON_STREAM_DECODE,
++	// buffer: linlon_stream_frame. Copies out the next displayed picture.
++	LINLON_STREAM_GET_FRAME,
++	// no buffer. Seek: STOP, input and output flush, drop queued pictures
++	// and input; the frame buffers are kept and the firmware restarted.
++	LINLON_STREAM_FLUSH,
++	// buffer: linlon_stream_info.
++	LINLON_STREAM_INFO,
++	// buffer: linlon_stream_frame_planes (copy into caller planes).
++	LINLON_STREAM_GET_FRAME_PLANES,
++	// no buffer: end the stream, free its memory (close() does the same).
++	LINLON_STREAM_CLOSE,
++};
++
++
++// linlon_info::state
++enum {
++	LINLON_STATE_OFF = 0,		// no open file: domain may be on, VPU in reset
++	LINLON_STATE_READY,			// powered, clocked, out of reset, HW id read
++	LINLON_STATE_FAILED,		// bring-up failed: see bringup_status
++};
++
++// linlon_info::features
++enum {
++	LINLON_FEATURE_DECODE	= 1u << 0,	// streaming decode available
++	LINLON_FEATURE_ENCODE	= 1u << 1,	// streaming encode available
++	LINLON_FEATURE_FRAME_PLANES = 1u << 2,	// STREAM_GET_FRAME_PLANES
++	LINLON_FEATURE_SEEK		= 1u << 3,	// STREAM_FLUSH keeps the frame buffers
++	LINLON_FEATURE_PTS		= 1u << 4,	// FEED pts come back on frames
++	LINLON_FEATURE_RECOVER	= 1u << 5,	// a hung stream is terminated (or
++										// the cores reset) at close
++	LINLON_FEATURE_IRQ		= 1u << 6,	// PLIC 74 handler installed (else
++										// the driver polls every 2 ms)
++};
++
++// linlon_info::codecs (bit = codec)
++enum {
++	LINLON_CODEC_H264	= 1,
++	LINLON_CODEC_HEVC	= 2,
++	LINLON_CODEC_VP9	= 3,
++	LINLON_CODEC_VP8	= 4,
++	LINLON_CODEC_MPEG2	= 5,
++	LINLON_CODEC_MPEG4	= 6,
++	LINLON_CODEC_JPEG	= 7,
++};
++
++
++struct linlon_info {
++	uint32	version;			// out: LINLON_IOCTL_VERSION
++	uint32	min_version;		// out: LINLON_IOCTL_MIN_VERSION
++	uint32	features;			// out: LINLON_FEATURE_*
++	uint32	state;				// out: LINLON_STATE_*
++	int32	bringup_status;		// out: status_t of the last bring-up
++
++	uint32	hw_id_raw;			// out: register 0x00 (0 if not read)
++	uint32	product;			// out: hw_id_raw >> 16 (0x5662/3 = v52_v76)
++	uint32	revision;			// out: bits 15:8 (K1: 80)
++	uint32	patch;				// out: bits 7:0 (K1: 2)
++	uint32	ncores;				// out: register 0x08
++	uint32	nlsid;				// out: register 0x0c
++	uint32	corelsid;			// out: register 0x10 after the core reset
++	uint32	fuse;				// out: register 0x34
++	uint32	config;				// out: register 0x38
++	uint32	protctrl;			// out: register 0x40
++
++	uint32	clock_khz;			// out: programmed VPU clock
++	uint32	apmu_pwr_status;	// out: APMU+0xf0
++	uint32	apmu_vpu_pwr_ctrl;	// out: APMU+0xa8
++	uint32	apmu_vpu_clk_res;	// out: APMU+0xa4
++	uint32	reset_usecs;		// out: core reset (RESET -> CORELSID) time
++
++	uint32	open_count;			// out: open file descriptors
++	uint32	codecs_decode;		// out: 1 << LINLON_CODEC_* with firmware
++	uint32	codecs_encode;		//		present (decoders, encoders)
++	char	firmware_dir[64];	// out: firmware folder the driver uses
++	uint32	reserved[8];
++
++	// Version 2 (filled when the buffer holds them)
++	uint32	irq_count;			// out: VPU interrupts since bring-up
++	uint32	stream_active;		// out: 1 while a stream is open
++	uint32	core_resets;		// out: recovery core resets since bring-up
++	uint32	reserved2[5];
++};
++
++
++// #pragma mark - version 2: streaming decode
++
++
++// linlon_stream_frame::format; same values and packing as wave511:
++// 8-bit 4:2:0, cropped to the display size, no row padding.
++enum {
++	LINLON_FMT_I420	= 0,
++	LINLON_FMT_NV12	= 1,
++};
++
++// linlon_stream_info::phase (numbering shared with WAVE511_PHASE_*)
++enum {
++	LINLON_PHASE_IDLE	= 0,	// no stream on this descriptor
++	LINLON_PHASE_OPEN	= 1,	// firmware running, sequence not known yet
++	LINLON_PHASE_SEQ	= 2,	// sequence known, frame buffers being set up
++	LINLON_PHASE_READY	= 3,	// frame buffers given to the firmware
++	LINLON_PHASE_END	= 5,	// end of stream (or sequence change) reached
++	LINLON_PHASE_FAILED	= 6,	// see last_error; STREAM_OPEN again
++};
++
++struct linlon_stream_open {
++	uint32	version;		// in: LINLON_IOCTL_VERSION (2)
++	uint32	codec;			// in: LINLON_CODEC_H264, _HEVC, _VP9 (also
++							// _VP8, _MPEG2, _MPEG4 when firmware exists)
++	uint32	max_width;		// in: refuse larger streams; 0 = 4096
++	uint32	max_height;		// in: 0 = 2304
++	uint32	queue_frames;	// in: decoded pictures the driver may hold
++							// for GET_FRAME; 0 = 2 (1..8)
++	uint32	ring_kib;		// in: input buffers in total, KiB; 0 = 4096
++							// (512..32768), split into 8 slots
++	uint32	flags;			// in: LINLON_OPEN_*
++	uint32	reserved[5];
++};
++
++// linlon_stream_open::flags
++enum {
++	// Frame buffers non-cacheable instead of cached + cache maintenance
++	// (A/B switch for the copy-out cost; the result must be identical).
++	LINLON_OPEN_NC_FRAMES	= 1u << 0,
++	// Log every firmware message to the syslog (slow; bring-up only).
++	LINLON_OPEN_TRACE		= 1u << 1,
++	// Ask the firmware not to reorder (output in decode order).
++	LINLON_OPEN_NO_REORDER	= 1u << 2,
++};
++
++// linlon_stream_feed::flags
++enum {
++	LINLON_FEED_EOS			= 1u << 0,	// no more data after these bytes
++	LINLON_FEED_PTS			= 1u << 1,	// `pts` belongs to these bytes
++	LINLON_FEED_END_OF_FRAME = 1u << 2,	// the bytes end an access unit
++	LINLON_FEED_CODEC_CONFIG = 1u << 3,	// the bytes are only headers
++};
++
++struct linlon_stream_feed {
++	const void*	data;		// in: Annex-B (H.264/HEVC) or frame bytes
++	uint32		size;		// in: may be 0 (e.g. only LINLON_FEED_EOS)
++	uint32		flags;		// in: LINLON_FEED_*
++	int64		pts;		// in: with LINLON_FEED_PTS, any unit
++	uint32		accepted;	// out: bytes taken; 0 = no free slot (or the
++							// PTS table is full): DECODE, then retry
++	uint32		ring_free;	// out: bytes the free slots hold
++};
++
++// linlon_stream_decode::status_flags (same bits as WAVE511_SF_*)
++enum {
++	LINLON_SF_SEQ_READY		= 1u << 0,
++	LINLON_SF_NEED_DATA		= 1u << 1,	// a slot is free (and no EOS yet)
++	LINLON_SF_FRAME_READY	= 1u << 2,
++	LINLON_SF_QUEUE_FULL	= 1u << 3,	// take frames to keep it decoding
++	LINLON_SF_BUSY			= 1u << 4,	// the firmware holds input
++	LINLON_SF_END			= 1u << 5,	// end of stream reached; drain
++	LINLON_SF_SEQ_CHANGED	= 1u << 6,	// buffers too small for the new
++										// sequence: drain, STREAM_OPEN again
++};
++
++struct linlon_stream_decode {
++	uint32	timeout_us;		// in: longest wait; 0 = look once (max 2 s)
++	uint32	max_pictures;	// in: unused, for wave511 symmetry
++	uint32	status_flags;	// out: LINLON_SF_*
++	uint32	pictures;		// out: pictures that became ready in this call
++	uint32	frames_ready;	// out: pictures waiting for GET_FRAME
++	uint32	reserved;
++};
++
++// linlon_stream_frame::out_flags
++enum {
++	LINLON_FRAME_HAS_PTS	= 1u << 0,
++	LINLON_FRAME_ERROR		= 1u << 1,	// firmware flagged it corrupt
++};
++
++// B_WOULD_BLOCK when no picture is waiting, B_BUFFER_OVERFLOW (picture
++// kept, `bytes` = size needed) when `size` is too small; buffer NULL
++// drops the picture.
++struct linlon_stream_frame {
++	uint32	format;			// in: LINLON_FMT_*
++	uint32	size;			// in: bytes at `buffer`
++	void*	buffer;			// in: user memory, or NULL
++	uint32	width;			// out: display size
++	uint32	height;
++	uint32	bytes;			// out: bytes written (or needed)
++	uint32	sequence;		// out: display order since OPEN/FLUSH
++	uint32	fb_index;		// out: frame buffer it came from
++	uint32	out_flags;		// out: LINLON_FRAME_*
++	int64	pts;			// out: valid with LINLON_FRAME_HAS_PTS
++	uint32	frame_flags;	// out: raw MVE_BUFFER_FRAME_FLAG_* word
++	uint32	reserved;
++};
++
++// Same rules as WAVE511_STREAM_GET_FRAME_PLANES.
++struct linlon_stream_frame_planes {
++	uint32	version;		// in: 2
++	uint32	format;			// in: LINLON_FMT_*
++	uint32	max_width;		// in: largest display size the planes hold
++	uint32	max_height;
++	void*	plane[3];		// in: user memory
++	uint32	stride[3];		// in: bytes from one row to the next
++	uint32	flags;			// in: must be 0
++	uint32	width;			// out
++	uint32	height;
++	uint32	sequence;
++	uint32	fb_index;
++	uint32	out_flags;
++	uint32	frame_flags;
++	int64	pts;
++	uint32	flush_us;		// out: cache-invalidate time of this call
++	uint32	copy_us;		// out: copy time of this call
++	uint32	reserved[4];
++};
++
++struct linlon_stream_info {
++	uint32		version;		// out: LINLON_IOCTL_VERSION
++	uint32		phase;			// out: LINLON_PHASE_*
++	int32		last_error;		// out: status_t that failed the stream
++	uint32		fw_error_code;	// out: MVE_ERROR_* of a firmware ERROR
++	char		fw_message[128];	// out: its text (or the last event text)
++	uint32		codec;
++	uint32		protocol;		// out: major << 8 | minor of the firmware
++	uint32		alloc_width;	// out: FRAME_ALLOC_PARAM planar size
++	uint32		alloc_height;
++	uint32		display_width;	// out: visible size of the last frame
++	uint32		display_height;
++	uint32		stride;			// out: luma stride of the frame buffers
++	uint32		buffers_min;	// out: SEQUENCE_PARAMETERS planar count
++	uint32		fb_count;		// out: frame buffers allocated
++	uint32		bitdepth;		// out: luma bit depth of the sequence
++	uint32		interlaced;
++	uint32		ring_size;		// out: bytes in all slots
++	uint32		ring_free;		// out: bytes in the free slots
++	uint32		slots_at_fw;	// out: input slots the firmware holds
++	uint32		frames_at_fw;	// out: frame buffers the firmware holds
++	uint32		frames_decoded;	// out: frames returned with a picture
++	uint32		frames_fetched;	// out: copied out by GET_FRAME
++	uint32		frames_dropped;	// out: dropped by FLUSH or NULL buffer
++	uint32		frame_errors;	// out: corrupt flags + corrupt events
++	uint32		queued;			// out: pictures waiting for GET_FRAME
++	uint32		messages;		// out: firmware messages handled
++	uint32		rpc_calls;		// out: firmware memory requests served
++	uint32		rpc_pages;		// out: pages the firmware holds now
++	uint32		pool_pages;		// out: non-cacheable pages in use
++	uint32		irqs;			// out: interrupts during this stream
++	uint32		polls;			// out: worker wake-ups without an IRQ
++	uint32		switch_ins;		// out: job-queue adds
++	uint32		idles;			// out: IDLE messages
++	uint64		bytes_fed;
++	uint64		bytes_consumed;	// out: bytes of returned input slots
++	bigtime_t	open_usecs;		// out: STREAM_OPEN time (firmware start)
++	bigtime_t	first_frame_usecs;	// out: OPEN to the first picture
++	bigtime_t	copy_usecs;		// out: GET_FRAME copy time, total
++	bigtime_t	flush_usecs;	// out: the cache part of copy_usecs
++	uint32		reserved[8];
++};
++
++
++#endif	/* LINLON_K1_IOCTL_H */
+diff -ruN ffmpeg-wave511_v3/src/ffmpeg-4.3/libavcodec/Makefile ffmpeg-wave511_v4/src/ffmpeg-4.3/libavcodec/Makefile
+--- ffmpeg-wave511_v3/src/ffmpeg-4.3/libavcodec/Makefile	2026-12-04 00:27:45.028163993 -0500
++++ ffmpeg-wave511_v4/src/ffmpeg-4.3/libavcodec/Makefile	2026-12-09 22:05:28.886313652 -0500
+@@ -374,6 +374,7 @@
+ OBJS-$(CONFIG_H264_VIDEOTOOLBOX_ENCODER) += videotoolboxenc.o
+ OBJS-$(CONFIG_H264_V4L2M2M_DECODER)    += v4l2_m2m_dec.o
+ OBJS-$(CONFIG_H264_WAVE511_DECODER)     += wave511dec.o
++OBJS-$(CONFIG_H264_LINLON_DECODER)      += linlondec.o
+ OBJS-$(CONFIG_H264_V4L2M2M_ENCODER)    += v4l2_m2m_enc.o
+ OBJS-$(CONFIG_HAP_DECODER)             += hapdec.o hap.o
+ OBJS-$(CONFIG_HAP_ENCODER)             += hapenc.o hap.o
+@@ -1169,6 +1170,7 @@
+ SKIPHEADERS-$(CONFIG_LIBWEBP_ENCODER)  += libwebpenc_common.h
+ SKIPHEADERS-$(CONFIG_MEDIACODEC)       += mediacodecdec_common.h mediacodec_surface.h mediacodec_wrapper.h mediacodec_sw_buffer.h
+ SKIPHEADERS-$(CONFIG_MEDIAFOUNDATION)  += mf_utils.h
++SKIPHEADERS-$(CONFIG_LINLON)           += linlon_ioctl.h
+ SKIPHEADERS-$(CONFIG_WAVE511)          += wave511_ioctl.h
+ SKIPHEADERS-$(CONFIG_NVDEC)            += nvdec.h
+ SKIPHEADERS-$(CONFIG_NVENC)            += nvenc.h
+diff -ruN ffmpeg-wave511_v3/src/ffmpeg-4.3/libavcodec/wave511dec.c ffmpeg-wave511_v4/src/ffmpeg-4.3/libavcodec/wave511dec.c
+--- ffmpeg-wave511_v3/src/ffmpeg-4.3/libavcodec/wave511dec.c	2026-12-04 09:05:03.309833589 -0500
++++ ffmpeg-wave511_v4/src/ffmpeg-4.3/libavcodec/wave511dec.c	2026-12-09 22:05:28.878313443 -0500
+@@ -365,18 +365,34 @@
+ /* ------------------------------------------------------------------ */
+ /* software path: a private h264 context, fed the bsf output           */
+ 
+-static const AVCodec *w511_sw_codec(void)
++static const AVCodec *w511_find_codec(const char *name)
+ {
+     const AVCodec *c;
+     void *it = NULL;
+     while ((c = av_codec_iterate(&it))) {
+         if (c->id == AV_CODEC_ID_H264 && av_codec_is_decoder(c) &&
+-            !strcmp(c->name, "h264"))
++            !strcmp(c->name, name))
+             return c;
+     }
+     return NULL;
+ }
+ 
++/* Beacon 0.7.1: on the SpacemiT K1 (no Wave511 node, a Linlon node) the
++ * "software" decoder is h264_linlon, which decodes on the Linlon VPU and
++ * has its own software fallback. On the JH7110 there is no Linlon node,
++ * so this is the plain software h264 decoder exactly as before. */
++static const AVCodec *w511_sw_codec(void)
++{
++    const char *env = getenv("BEACON_LINLON");
++
++    if (!(env && !strcmp(env, "0")) && access("/dev/video/linlon/1", F_OK) == 0) {
++        const AVCodec *c = w511_find_codec("h264_linlon");
++        if (c)
++            return c;
++    }
++    return w511_find_codec("h264");
++}
++
+ static int w511_sw_open(AVCodecContext *avctx)
+ {
+     W511Context *s = avctx->priv_data;

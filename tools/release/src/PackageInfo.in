@@ -2,7 +2,7 @@ name			netfarer
 version			@VERSION@-@REV@
 architecture		riscv64
 summary			"Webscape Netfarer web browser, based on Mozilla Firefox @FFVERSION@"
-description		"Webscape Netfarer is a web browser based on Mozilla Firefox @FFVERSION@, built for Beacon and other Haiku-family systems on riscv64. H.264 video uses the StarFive JH7110 Wave511 decoder when the Beacon wave511 driver and firmware are present, and software otherwise. Based on Mozilla Firefox; not affiliated with or endorsed by Mozilla. Not affiliated with Netscape."
+description		"Webscape Netfarer is a web browser based on Mozilla Firefox @FFVERSION@, built for Beacon and other Haiku-family systems on riscv64. H.264 video uses the StarFive JH7110 Wave511 decoder or the SpacemiT K1 Linlon decoder when the Beacon driver and firmware are present, and software otherwise. Video is shown on the hardware video layer (/dev/misc/video_overlay) on JH7110 and SpacemiT K1 boards (on by default; NETFARER_VIDEO_OVERLAY=0 turns it off). Based on Mozilla Firefox; not affiliated with or endorsed by Mozilla. Not affiliated with Netscape."
 packager		"Beacon Project <https://github.com/spacemonkeyboom/Webscape-Netfarer>"
 vendor			"Beacon Project"
 licenses {
@@ -21,6 +21,7 @@ provides {
 }
 requires {
 	haiku
+	mesa >= 26.2.8-110
 	lib:libgcc_s >= 1
 	lib:libstdc++ >= 6
 }

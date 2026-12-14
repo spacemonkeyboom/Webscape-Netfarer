@@ -54,6 +54,9 @@ done
 B=$H/bundle/Netfarer
 mkdir -p "$B"
 cp -al "$NF_BASE/lib" "$NF_BASE/netfarer" "$NF_BASE/fonts" "$NF_BASE/mmapfix.so" "$NF_BASE/mmapfix.c" "$B/"
+# Deskbar names a running app after its executable file: call the browser
+# binary "Netfarer" (the link in our bundle only; the input stays as it is).
+mv "$B/netfarer/netfarer" "$B/netfarer/Netfarer"
 
 # --- FFmpeg: our libavcodec (h264_wave511 + the full software decoders) -------
 rm -f "$B/lib/libavcodec.so.58" "$B/lib/libavcodec.so.58.91.100"
@@ -148,9 +151,9 @@ for f in Netfarer netfarer-retro; do
 	"$HT/resattr/resattr" -O -o "$P/apps/Netfarer/$f" "$B/icons/netfarer-icon.rsrc"
 done
 # The browser binaries get the icon too: Deskbar shows a running app with the
-# icon of the executable that runs (netfarer/netfarer, which starts
+# icon of the executable that runs (netfarer/Netfarer, which starts
 # netfarer-bin), not the launcher script's.
-for f in netfarer/netfarer netfarer/netfarer-bin; do
+for f in netfarer/Netfarer netfarer/netfarer-bin; do
 	rm "$P/apps/Netfarer/$f"; cp "$B/$f" "$P/apps/Netfarer/$f"
 	"$HT/resattr/resattr" -O -o "$P/apps/Netfarer/$f" "$B/icons/netfarer-icon.rsrc"
 done
@@ -166,7 +169,7 @@ sed "s|@REV@|$NF_REV|g; s|@VERSION@|$NF_VERSION|g; s|@FFVERSION@|$FF_VERSION|g; 
 "$HT/package/package" create -q -C "$P" -i "$H/bundle/PackageInfo" "$H/dist/netfarer-$NF_VERSION-$NF_REV-riscv64.hpkg"
 "$HT/package/package" list -a "$H/dist/netfarer-$NF_VERSION-$NF_REV-riscv64.hpkg" > "$H/bundle/hpkg-listing.txt"
 # Clear the host attribute emulation entries for the two launcher copies.
-"$HT/rm_attrs" "$P/apps/Netfarer/Netfarer" "$P/apps/Netfarer/netfarer-retro" "$P/apps/Netfarer/netfarer/netfarer" "$P/apps/Netfarer/netfarer/netfarer-bin"
+"$HT/rm_attrs" "$P/apps/Netfarer/Netfarer" "$P/apps/Netfarer/netfarer-retro" "$P/apps/Netfarer/netfarer/Netfarer" "$P/apps/Netfarer/netfarer/netfarer-bin"
 echo "attributes in hpkg (expect 10: two icons and an app signature on each launcher, two icons on each browser binary):"
 grep -c '<BEOS' "$H/bundle/hpkg-listing.txt" || true
 

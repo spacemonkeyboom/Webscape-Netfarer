@@ -1,0 +1,23 @@
+Beacon: Haiku's get_cpuid() and cpuid_info exist only on x86. The HaikuPorts
+nsSystemInfo.cpp code calls them unconditionally, which does not build on
+riscv64. Guard the CPUID block so other architectures skip it.
+SPDX-License-Identifier: MPL-2.0 (same licence as the file changed)
+
+--- a/xpcom/base/nsSystemInfo.cpp
++++ b/xpcom/base/nsSystemInfo.cpp
+@@ -1368,6 +1368,7 @@
+       }
+     }
+ 
++#if defined(__x86_64__) || defined(__i386__)  // Beacon: get_cpuid() exists only on x86
+     cpuid_info baseInfo;
+     if (get_cpuid(&baseInfo, 0, 0) == B_OK) {
+       char vendor[13];
+@@ -1425,6 +1426,7 @@
+         }
+       }
+     }
++#endif  // Beacon: x86 cpuid only
+   }
+ #else
+   info.cpuCount = PR_GetNumberOfProcessors();

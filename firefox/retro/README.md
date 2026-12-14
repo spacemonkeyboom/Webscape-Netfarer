@@ -1,6 +1,8 @@
 > Copied from the working folder nf-retro_v1 for publication. Here: `stage1/` = `profile/`, `page/`, `app/`, `go-retro.sh` (board test launcher, paths under /boot/home/nf), `cut_icons.py`; `stage2/` = the draft patch. The release bundle uses `Netfarer --retro` instead of go-retro.sh. Screenshots (`shots/`) and the test rig are not copied.
 
-> **Version 2** (Netfarer 0.2, Firefox 160 fixes, bigger toolbar, Grok icon set) is in [v2/](v2/); see `v2/NOTES.md`. Stage 1 below is kept for reference.
+> **Version 2** (Firefox 160 fixes, bigger toolbar, Grok icon set) is in [v2/](v2/); see `v2/NOTES.md`.
+
+> **What ships:** the Netfarer release packages (0.2-4 to 0.5) contain the **stage 1** files below (`stage1/`, byte for byte; `NOTES.md` in the package is an earlier copy of this file). Version 2 is not in a release package yet.
 
 # nf-retro_v1: the Netfarer Retro interface (2026-12-04)
 

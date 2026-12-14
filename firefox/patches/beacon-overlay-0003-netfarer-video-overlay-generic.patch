@@ -1,0 +1,104 @@
+--- a/gfx/webrender_bindings/HaikuVideoOverlay.cpp	2026-12-09 18:54:41.127543351 -0500
++++ b/gfx/webrender_bindings/HaikuVideoOverlay.cpp	2026-12-09 18:54:41.151543895 -0500
+@@ -20,10 +20,13 @@
+ 
+ namespace {
+ 
+-// Beacon dc8200_overlay ioctl contract, version 2
+-// (haiku/src/add-ons/kernel/drivers/graphics/dc8200_overlay/
+-// dc8200_overlay_ioctl.h, MIT). Mirrored here with fixed-size types.
+-constexpr const char* kDevice = "/dev/misc/dc8200_overlay";
++// Beacon hardware video layer contract, version 2+ (haiku/headers/private/
++// drivers/video_overlay_ioctl.h, MIT; byte-identical to dc8200_overlay v4).
++// Mirrored here with fixed-size types. The generic device is published by
++// dc8200_overlay (JH7110) and saturn_overlay (SpacemiT K1); older JH7110
++// images only have the dc8200 name.
++constexpr const char* kDevice = "/dev/misc/video_overlay";
++constexpr const char* kDeviceDC8200 = "/dev/misc/dc8200_overlay";
+ constexpr unsigned long kOpBase = 9999 + 0x8200;  // B_DEVICE_OP_CODES_END
+ constexpr unsigned long kOpGetInfo = kOpBase;
+ constexpr unsigned long kOpHide = kOpBase + 2;
+@@ -60,8 +63,26 @@
+   uint32_t panel_config_ex;
+   uint32_t frame_buffer_config_check;
+   uint32_t overlay_visible;
+-  uint32_t reserved[8];
++  // Capability block (zero from the 0.7 dc8200 driver = DC8200 limits).
++  uint32_t driver;
++  uint32_t caps;
++  uint16_t max_width;
++  uint16_t max_height;
++  uint16_t max_downscale;
++  uint16_t max_upscale;
++  uint16_t src_x_align_yuv420;
++  uint16_t src_x_align_packed;
++  uint32_t frame_period;
++  uint32_t reserved[2];
+ };
++static_assert(sizeof(OverlayInfo) == 112, "video_overlay_info layout");
++
++constexpr uint32_t kDriverSaturn = 0x5341544e;  // 'SATN'
++
++// Limits of the open driver (DC8200 values until Open() reads them).
++int32_t gSrcXAlign = 128;
++int32_t gMaxWidth = 1920;
++int32_t gMaxHeight = 1088;
+ 
+ struct OverlayAlloc {
+   uint32_t format;
+@@ -231,7 +252,7 @@
+     return false;
+   }
+   if (!CropAxis(aPicture.width, aScreenRect.x, aScreenRect.width,
+-                aScreen.width, 128, &aCrop->mSrcX, &aCrop->mSrcW,
++                aScreen.width, gSrcXAlign, &aCrop->mSrcX, &aCrop->mSrcW,
+                 &aCrop->mDstX, &aCrop->mDstW) ||
+       !CropAxis(aPicture.height, aScreenRect.y, aScreenRect.height,
+                 aScreen.height, 2, &aCrop->mSrcY, &aCrop->mSrcH,
+@@ -267,6 +288,9 @@
+     return true;
+   }
+   int fd = open(kDevice, O_RDWR | O_CLOEXEC);
++  if (fd < 0 && errno == ENOENT) {
++    fd = open(kDeviceDC8200, O_RDWR | O_CLOEXEC);
++  }
+   if (fd < 0) {
+     return false;
+   }
+@@ -276,7 +300,7 @@
+     if (!mLoggedError) {
+       mLoggedError = true;
+       fprintf(stderr,
+-              "Netfarer: video overlay needs dc8200_overlay version 2 "
++              "Netfarer: video overlay needs video_overlay version 2 "
+               "(found %u)\n",
+               unsigned(info.version));
+     }
+@@ -286,7 +310,17 @@
+   mFd = fd;
+   mScreenSize = gfx::IntSize(int32_t(info.display_h & 0xffff),
+                              int32_t(info.display_v & 0xffff));
+-  fprintf(stderr, "Netfarer: video overlay on (DC8200 overlay 0, %dx%d)\n",
++  if (info.driver != 0) {
++    if (info.src_x_align_yuv420 >= 2) {
++      gSrcXAlign = info.src_x_align_yuv420;
++    }
++    if (info.max_width >= 16 && info.max_height >= 16) {
++      gMaxWidth = info.max_width;
++      gMaxHeight = info.max_height;
++    }
++  }
++  fprintf(stderr, "Netfarer: video overlay on (%s, %dx%d)\n",
++          info.driver == kDriverSaturn ? "K1 Saturn RDMA1" : "DC8200 overlay 0",
+           mScreenSize.width, mScreenSize.height);
+   return true;
+ }
+@@ -314,7 +348,7 @@
+     return false;
+   }
+   gfx::IntSize size = AllocSizeFor(aPictureSize);
+-  if (size.width > 1920 || size.height > 1088) {
++  if (size.width > gMaxWidth || size.height > gMaxHeight) {
+     return false;
+   }
+   Crop crop;
